@@ -21,7 +21,7 @@ A power cut costs at most the change being written.
 
 ## Status
 
-In development; see [PLAN.md](PLAN.md). The crates' names are held on crates.io by 0.0.0 placeholders.
+0.1.0 is the first release: the change log and settings, with resuming after a reboot always on a freshly erased page. What comes next, and why the design is as it is, is in [PLAN.md](PLAN.md).
 
 ## Licence
 

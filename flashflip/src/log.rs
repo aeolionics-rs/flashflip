@@ -15,10 +15,9 @@
 //!   first that doesn't, or a read that fails, ends it. The current page is the one whose last
 //!   record is newer.
 //! - **The first append after opening** erases the page that doesn't hold the newest record and
-//!   goes there ([`Resume::EraseFirst`](crate::Resume::EraseFirst)), so no word a power cut may
-//!   have torn in an earlier session is ever written again. Later appends follow it in the same
-//!   page, a cursor in RAM moved on before each write. When the page is full, the other page is
-//!   erased and the log goes on there.
+//!   goes there, so no word a power cut may have torn in an earlier session is ever written
+//!   again. Later appends follow it in the same page, a cursor in RAM moved on before each write.
+//!   When the page is full, the other page is erased and the log goes on there.
 //! - **A failed write** (the flash's error) sends the append to the other page, erased first, to
 //!   try once more with the same record. If that fails too, the append returns the error, and its
 //!   sequence number is not used again.
@@ -29,6 +28,38 @@
 //! A power cut loses at most the append being made: an append that returned an error, or never
 //! returned, may or may not be in the log. History is kept at least back to the start of the
 //! current page, and up to a page more.
+//!
+//! # Example
+//!
+//! ```
+//! use flashflip::log::{ChangeLog, Error};
+//! use flashflip::{Log, PagePair};
+//!
+//! /// Note a boot in the log, then count the boots it holds, a bufferful of records at a time.
+//! fn boot<P: PagePair>(pages: P) -> Result<usize, Error<P::Error>> {
+//!     let mut log = ChangeLog::<_, 32>::open(pages);
+//!     log.append(b"boot")?;
+//!     // Larger than the longest record, so that every read gets at least one.
+//!     let mut buf = [0; 64];
+//!     let (mut seen, mut boots) = (0, 0);
+//!     loop {
+//!         let records = log.read_newest(seen, &mut buf)?;
+//!         let more = records.more();
+//!         for data in records {
+//!             seen += 1;
+//!             boots += usize::from(data == b"boot");
+//!         }
+//!         if !more {
+//!             return Ok(boots);
+//!         }
+//!     }
+//! }
+//! # #[cfg(feature = "testing")] {
+//! # let mut pages = flashflip::testing::TestPages::<4, 256>::new();
+//! # assert_eq!(boot(&mut pages), Ok(1));
+//! # assert_eq!(boot(&mut pages), Ok(2));
+//! # }
+//! ```
 
 use crate::asynch::PagePair as Pages;
 use crate::blocking::{Blocking, run};

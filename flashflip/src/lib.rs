@@ -14,7 +14,6 @@
 //! - [`settings`]: settings, [`settings::Settings`];
 //! - the traits a store implements: [`Log`] and [`Settings`], blocking, and their twins in
 //!   [`asynch`]; and [`State`], the caller's live values that [`Settings`] keeps;
-//! - [`Resume`]: whether a store may append, after a reboot, to a page written before it;
 //! - with the `testing` feature, the `testing` module: two pages of RAM flash that refuse a second
 //!   write to a word and can cut the power at any write or erase, and a driver that cuts it at
 //!   every one.
@@ -55,24 +54,6 @@ pub use pages::{Page, PagePair};
 pub use record::Key;
 pub use records::Records;
 
-/// Whether a store may append, after a reboot, to a page written before it.
-///
-/// A write the power cut short so early that nothing shows reads as erased flash, though the
-/// flash counts it as written. A store that appended there would write those words a second time,
-/// which flash with ECC refuses. So by default the first write after a store opens goes to the
-/// other page, erased first.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum Resume {
-    /// The first write after open erases the other page and goes there: always safe, at the cost
-    /// of an erase per session that writes.
-    #[default]
-    EraseFirst,
-    /// The first write after open appends after the current page's last whole record, if the page
-    /// ends cleanly there, and is read back to check it. Safe only on flash where writing a word
-    /// that reads erased but was torn either works or is refused without harming anything else.
-    Append,
-}
-
 /// The live values a [`Settings`] store keeps: the caller's own, in whatever form it likes. The
 /// store sees each value as bytes.
 pub trait State {
@@ -87,14 +68,8 @@ pub trait State {
     fn value(&self, key: Key, buf: &mut [u8]) -> Option<usize>;
 }
 
-/// A change log, blocking: records appended over time and read back newest first.
-///
-/// ```ignore
-/// let mut buf = [0; 64];
-/// for data in log.read_newest(0, &mut buf)? {
-///     // the newest record first
-/// }
-/// ```
+/// A change log, blocking: records appended over time and read back newest first. [`log`] has an
+/// example.
 pub trait Log {
     type Error;
 
@@ -117,7 +92,8 @@ pub trait Log {
     fn read_newest<'b>(&mut self, skip: usize, buf: &'b mut [u8]) -> Result<Records<'b>, Self::Error>;
 }
 
-/// A small key-value store whose live values are a [`State`] in RAM, blocking.
+/// A small key-value store whose live values are a [`State`] in RAM, blocking. [`settings`] has
+/// an example.
 pub trait Settings {
     type State: State;
     type Error;

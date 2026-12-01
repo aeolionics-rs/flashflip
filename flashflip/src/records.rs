@@ -44,7 +44,7 @@ impl<'b> Iterator for Records<'b> {
 
 /// Fills a buffer with records for a [`Records`]: what a log's `read_newest` uses.
 #[derive(Debug)]
-pub struct RecordsBuilder<'b> {
+pub(crate) struct RecordsBuilder<'b> {
     buf: &'b mut [u8],
     used: usize,
 }
@@ -64,6 +64,7 @@ impl<'b> RecordsBuilder<'b> {
 
     /// Add a record holding `data`, after the ones added already. Whether it fit: one that
     /// doesn't is left out, and so should every record after it be.
+    #[cfg(test)]
     pub fn push(&mut self, data: &[u8]) -> bool {
         let Ok(len) = u16::try_from(data.len()) else { return false };
         if self.room().is_none_or(|room| room < data.len()) {

@@ -234,7 +234,7 @@ The results decide two things:
 - Settings read and write each record whole through their buffer, so `N` bounds a value; a store that couldn't read every value at open makes no changes (2026-12-01).
 - Open never writes, and no page holding the newest complete state is ever erased.
 - A failed write flips to the other page, and read errors are taken as invalid records.
-- The default resume policy is `EraseFirst`; `Append` is opt-in.
+- The default resume policy is `EraseFirst`; `Append` is opt-in. `Resume` stays out of the API until `Append` exists, and the builder behind `Records` is private (2026-12-01).
 - Nothing assumes the flash is memory-mapped: reads copy into a buffer the caller lends, and the log's records come back as an `Iterator` over it, the same blocking and async. Reading mapped pages in place comes after the first release (2026-12-01).
 - A flash driver must return an uncorrectable ECC error from `read`, never fault.
 - The record format is shaped for one record per flash word on 16- and 32-byte words.

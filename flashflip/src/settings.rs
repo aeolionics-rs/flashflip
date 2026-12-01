@@ -36,6 +36,52 @@
 //! a value of up to [`record::max_data`]`(N, write size)` bytes. Opening pages holding a value
 //! longer than that, as one written with a larger `N` would, leaves it out of the [`State`], and
 //! the store then refuses every change with [`Error::Unread`], so that no snapshot loses it.
+//!
+//! # Example
+//!
+//! ```
+//! use flashflip::settings::{Error, Settings};
+//! use flashflip::{Key, PagePair, Settings as _, State};
+//!
+//! const VOLUME: Key = Key(1);
+//!
+//! /// The live values: a volume, one byte.
+//! #[derive(Default)]
+//! struct Live {
+//!     volume: Option<u8>,
+//! }
+//!
+//! impl State for Live {
+//!     fn apply(&mut self, key: Key, value: Option<&[u8]>) {
+//!         if key == VOLUME {
+//!             self.volume = value.and_then(|v| v.first().copied());
+//!         }
+//!     }
+//!
+//!     fn keys(&self) -> impl Iterator<Item = Key> + '_ {
+//!         self.volume.map(|_| VOLUME).into_iter()
+//!     }
+//!
+//!     fn value(&self, key: Key, buf: &mut [u8]) -> Option<usize> {
+//!         let volume = self.volume.filter(|_| key == VOLUME)?;
+//!         *buf.first_mut()? = volume;
+//!         Some(1)
+//!     }
+//! }
+//!
+//! /// Open the settings and turn the volume up one.
+//! fn turn_up<P: PagePair>(pages: P) -> Result<(), Error<P::Error>> {
+//!     let mut settings = Settings::<_, _, 32>::open(pages, Live::default());
+//!     let volume = settings.state().volume.unwrap_or(5);
+//!     settings.set(VOLUME, &[volume.saturating_add(1)])
+//! }
+//! # #[cfg(feature = "testing")] {
+//! # let mut pages = flashflip::testing::TestPages::<4, 256>::new();
+//! # turn_up(&mut pages).unwrap();
+//! # turn_up(&mut pages).unwrap();
+//! # assert_eq!(Settings::<_, _, 32>::open(&mut pages, Live::default()).state().volume, Some(7));
+//! # }
+//! ```
 
 use crate::State;
 use crate::asynch::PagePair as Pages;
