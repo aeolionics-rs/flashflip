@@ -162,16 +162,22 @@ pub enum EncodeError {
 /// is shorter than the record.
 pub fn encode(kind: Kind, key: Key, seq: u16, data: &[u8], write_size: usize, buf: &mut [u8]) -> Result<usize, EncodeError> {
     let data_len = u16::try_from(data.len()).map_err(|_| EncodeError::DataTooLong)?;
-    let n = size(data.len(), write_size);
-    let buf = buf.get_mut(..n).ok_or(EncodeError::BufferTooShort)?;
     let header = Header { kind, key, data_len, seq };
+    let buf = buf.get_mut(..header.size(write_size)).ok_or(EncodeError::BufferTooShort)?;
+    buf[HEADER..HEADER + data.len()].copy_from_slice(data);
+    Ok(seal(header, write_size, buf))
+}
+
+/// The record of `header` whose data is already in place in `buf`, after the header's room: its
+/// header, CRC and padding written round it. Its size; `buf` must hold it.
+pub(crate) fn seal(header: Header, write_size: usize, buf: &mut [u8]) -> usize {
+    let n = header.size(write_size);
     header.write(buf);
-    let end = HEADER + data.len();
-    buf[HEADER..end].copy_from_slice(data);
+    let end = HEADER + usize::from(header.data_len);
     let crc = crc32(&buf[..end]);
     buf[end..end + CRC].copy_from_slice(&crc.to_le_bytes());
-    buf[end + CRC..].fill(0xFF);
-    Ok(n)
+    buf[end + CRC..n].fill(0xFF);
+    n
 }
 
 /// The record at the front of `bytes`, if it is whole: its header and data. `bytes` must hold at

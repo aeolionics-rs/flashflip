@@ -11,10 +11,11 @@ use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 
 use embedded_storage_async::nor_flash::{ErrorType, NorFlash, NorFlashError, NorFlashErrorKind, ReadNorFlash};
-use flashflip::asynch::{Log, PagePair};
+use flashflip::asynch::{Log, PagePair, Settings as _};
 use flashflip::log::ChangeLog;
 use flashflip::record::{self, Kind};
-use flashflip::{Key, Page};
+use flashflip::settings::Settings;
+use flashflip::{Key, Page, State};
 use flashflip_embedded_storage::Pages;
 
 unsafe extern "C" {
@@ -114,6 +115,55 @@ pub extern "C" fn size_log_newest(out: *mut u8, len: usize) -> i32 {
     let out = unsafe { core::slice::from_raw_parts_mut(out, len) };
     match unsafe { (*core::ptr::addr_of_mut!(LOG)).as_mut() } {
         Some(log) => block_on(log.read_newest(0, out)).map_or(-1, |records| records.count() as i32),
+        None => -2,
+    }
+}
+
+/// A firmware's settings: four `u32`s, keys 1 to 4.
+#[derive(Default)]
+pub struct Four([Option<u32>; 4]);
+
+impl State for Four {
+    fn apply(&mut self, key: Key, value: Option<&[u8]>) {
+        if let Some(slot) = usize::from(key.0).checked_sub(1).and_then(|i| self.0.get_mut(i)) {
+            *slot = value.and_then(|v| v.try_into().ok()).map(u32::from_le_bytes);
+        }
+    }
+
+    fn keys(&self) -> impl Iterator<Item = Key> + '_ {
+        (1..=4).filter(|k| self.0[usize::from(*k) - 1].is_some()).map(Key)
+    }
+
+    fn value(&self, key: Key, buf: &mut [u8]) -> Option<usize> {
+        let value = self.0.get(usize::from(key.0).checked_sub(1)?)?.as_ref()?;
+        buf.get_mut(..4)?.copy_from_slice(&value.to_le_bytes());
+        Some(4)
+    }
+}
+
+static mut SETTINGS: Option<Settings<Pages<F>, Four, 32>> = None;
+
+/// Settings, async: opened, and a value set and removed.
+#[unsafe(no_mangle)]
+pub extern "C" fn size_settings_open() -> i32 {
+    let Ok(pages) = Pages::new_async(F, [0, 4096]) else { return -1 };
+    let settings = block_on(Settings::open_async(pages, Four::default()));
+    unsafe { *core::ptr::addr_of_mut!(SETTINGS) = Some(settings) };
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn size_settings_set(key: u16, value: u32) -> i32 {
+    match unsafe { (*core::ptr::addr_of_mut!(SETTINGS)).as_mut() } {
+        Some(settings) => block_on(settings.set(Key(key), &value.to_le_bytes())).map_or(-1, |()| 0),
+        None => -2,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn size_settings_remove(key: u16) -> i32 {
+    match unsafe { (*core::ptr::addr_of_mut!(SETTINGS)).as_mut() } {
+        Some(settings) => block_on(settings.remove(Key(key))).map_or(-1, |()| 0),
         None => -2,
     }
 }

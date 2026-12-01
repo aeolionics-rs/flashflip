@@ -109,41 +109,43 @@ Which flash allows `Append` is an open question, settled by bench tests (see "Be
 
 ## Settings (`flashflip::settings`)
 
-`Settings` is a log plus one rule: **every page starts with a complete snapshot.** A page that is opened, either at a flip or by `EraseFirst`, is filled like this:
+`Settings<P, S, N>` implements `Settings` over blocking pages and `asynch::Settings` over async ones, from one implementation, as the log does. It is a log plus one rule: **every page starts with a complete snapshot.**
 
-1. a data record for every live key (removed keys left out);
-2. a commit record;
-3. the change that caused the flip.
+- A snapshot is a data record for every key that has a value, then a commit record. A page without a commit record is ignored at open, so a cut anywhere in a snapshot leaves the other page in charge, and it still holds every value.
+- At open, the state is the newest committed page's records applied in order: the snapshot, then each change after the commit.
+- A change (`set` or `remove`) appends one record, data or remove, after the last in the page. The first change after opening (`EraseFirst`), a change that doesn't fit the page, and one whose write failed go to the other page instead, erased first: a snapshot of the values **with the change made**, then the commit record. A snapshot never has a change after it, so a page holding nothing but its snapshot and commit can always be written.
+- A failed write is tried once more that way, on the page without the newest whole snapshot, which may be the one whose snapshot just failed: the page holding the newest whole snapshot is never erased.
+- The change is applied to the caller's state once it is in flash, never before; a change that fails leaves the state as it was.
+- A change that changes nothing (a value set to what it is, a key removed that has none) writes nothing.
 
-A page without a commit record is ignored at open, so a cut anywhere in steps 1 and 2 leaves the other page in charge, and it still holds the full state. After the snapshot, a change appends one record: data for a set, remove for a delete.
+**Small data.** A change is refused (`Error::Full`) if a snapshot of the values with it, and the commit record, would not fit in a page: the limit is checked at every change, not found at a flip. A remove is never refused for that. Leave room in the page for changes, or every change erases one.
 
-At open, the state is the newest committed page: its snapshot, then each change after the commit, in order.
-
-A `set` is refused if the snapshot plus the new record would not fit in a page. The live data must fit in one page with room left for changes. That is the "small data" limit, checked on every write rather than discovered at a flip.
+**The buffer.** `N` bytes, through which every record is read and written whole, so it holds the largest record: values up to `record::max_data(N, write size)` bytes (53 for `N = 64`). A value longer than that is refused (`Error::DataTooLong`). Opening pages that hold a longer one, written with a larger `N`, or a read that fails during the replay, leaves that value out of the state; the store then refuses every change (`Error::Unread`), so that no snapshot loses it.
 
 The live values are the caller's own state, not a map of the store's:
 
 ```rust
 pub trait State {
-    /// A value read back, at open or after a change: `None` for a removed key.
-    fn apply(&mut self, key: u16, value: Option<&[u8]>);
-    /// Every live key and its value, for a snapshot.
-    fn for_each(&self, f: impl FnMut(u16, &[u8]));
+    /// `key`'s value as read back, at open or after a change: `None` once it's removed.
+    fn apply(&mut self, key: Key, value: Option<&[u8]>);
+    /// The keys that have a value now, for a snapshot.
+    fn keys(&self) -> impl Iterator<Item = Key> + '_;
+    /// `key`'s value, written into `buf`: its length, or `None` if it has none or `buf` is too short.
+    fn value(&self, key: Key, buf: &mut [u8]) -> Option<usize>;
 }
 ```
 
-- `open` replays the committed page into the caller's `S`.
-- `set(key, value)` and `remove(key)` append one record, then apply it.
-- A flip snapshots from `S`.
-
-The caller keeps its typed struct and its own encoding of each key's value. The store sees bytes.
+- `open(pages, state)` replays the committed page into the caller's `state`, which should start with no values: every key it lists goes into the next snapshot.
+- `set(key, value)` and `remove(key)` write, then apply.
+- The caller keeps its typed struct and its own encoding of each key's value. The store sees bytes, and asks for them one key at a time into its buffer, so a snapshot can be written async.
 
 ## Size and RAM
 
 - Target: the log plus `Settings`, both async, in **2 KB or less** on thumbv6m at opt-level "z". A single-record prototype of this design measured 1.5 KB in the same setup.
-- Measured after phase 1: `ChangeLog`, async, opened, appended to and read back, about **3.7 KB** in that setup: about 0.9 KB to open (scanning), 0.9 KB to append, 1.2 KB to read back. Over the target: CI's budget is set from that measurement for now (4.5 KB for all `size/` measures), and the code is shrunk after the first release; see open question 3.
+- Measured after phase 1: `ChangeLog`, async, opened, appended to and read back, about **3.7 KB** in that setup: about 0.9 KB to open (scanning), 0.9 KB to append, 1.2 KB to read back. Over the target: CI's budget is set from the measurements for now, and the code is shrunk after the first release; see open question 3.
+- Measured after phase 2: settings, async, opened, set and removed, about **3.1 KB** more: 1.2 KB for a change (the size check, the append and the flip), 0.9 KB to open and replay, and the rest for writing records. With the log and the record entry point, 7.3 KB in all; CI's budget is 8 KB.
 - Measure it in CI with a build over an extern flash, so a change that grows it shows up.
-- RAM: one record buffer (the largest record, rounded up to a word), which can be the caller's, and a few words of cursor.
+- RAM: the store's buffer of `N` bytes (for settings, the largest record), and a few words of cursor.
 - No `core::fmt` reachable from the crates' code, including from `unwrap` and `assert`: they return errors instead.
 
 ## Tests
@@ -228,7 +230,8 @@ The results decide two things:
 - Its own repo. The stores are modules of `flashflip`, so what they share stays private (2026-12-01); the bridge to `embedded-storage` is a crate of its own, so its types stay out of the API (2026-12-01). The test pages are in `flashflip` behind a feature.
 - Pages are two offsets within memory managed by one flash controller; two controllers are out of scope for now (2026-12-01).
 - Two pages only, small data only.
-- One record format and one log under both the change log and settings. Settings snapshot on every page they open.
+- One record format and one log under both the change log and settings. Settings snapshot on every page they open: the values with the change made, then the commit (2026-12-01).
+- Settings read and write each record whole through their buffer, so `N` bounds a value; a store that couldn't read every value at open makes no changes (2026-12-01).
 - Open never writes, and no page holding the newest complete state is ever erased.
 - A failed write flips to the other page, and read errors are taken as invalid records.
 - The default resume policy is `EraseFirst`; `Append` is opt-in.
@@ -245,4 +248,4 @@ The results decide two things:
    - leave encoding to the caller;
    - an optional `minicbor` feature for parts with room;
    - a minimal CBOR subset of our own (integers, byte and text strings, arrays, maps).
-3. **Code size.** The log alone is about 3.7 KB against a 2 KB target for the log and settings together. Decided: release first with CI's budget set from what is measured, raised again for the settings, and shrink after the release. Places to look: `read_newest` walking the headers again for each record, and the size of the async state machines.
+3. **Code size.** The log alone is about 3.7 KB, and settings about 3.1 KB, against a 2 KB target for the two together. Decided: release first with CI's budget set from what is measured, raised again for the settings, and shrink after the release. Places to look: `read_newest` walking the headers again for each record, and the size of the async state machines.

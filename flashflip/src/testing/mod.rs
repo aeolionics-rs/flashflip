@@ -10,6 +10,8 @@
 //!   with each kind of [`Tear`], handing each result to a check.
 //! - [`block_on`]: an async store's future run to its end (the RAM flash never waits).
 
+#[cfg(test)]
+pub(crate) mod flaky;
 mod pages;
 
 use core::pin::pin;

@@ -11,6 +11,7 @@
 //! - [`record`]: the record format;
 //! - [`records`]: records read out of a log into the caller's buffer, and the iterator over them;
 //! - [`log`]: the change log, [`log::ChangeLog`];
+//! - [`settings`]: settings, [`settings::Settings`];
 //! - the traits a store implements: [`Log`] and [`Settings`], blocking, and their twins in
 //!   [`asynch`]; and [`State`], the caller's live values that [`Settings`] keeps;
 //! - [`Resume`]: whether a store may append, after a reboot, to a page written before it;
@@ -18,9 +19,9 @@
 //!   write to a word and can cut the power at any write or erase, and a driver that cuts it at
 //!   every one.
 //!
-//! The stores are [`log::ChangeLog`], a change log, and settings (a small key-value store whose
-//! live values are in RAM), to come. `flashflip-embedded-storage` puts the two pages on any NOR flash that
-//! implements `embedded-storage`.
+//! The stores are [`log::ChangeLog`], a change log, and [`settings::Settings`], a small key-value
+//! store whose live values are the caller's own, in RAM. `flashflip-embedded-storage` puts the two
+//! pages on any NOR flash that implements `embedded-storage`.
 //!
 //! # What a store survives
 //!
@@ -40,10 +41,12 @@ extern crate std;
 
 mod blocking;
 mod crc;
+mod io;
 pub mod log;
 pub mod pages;
 pub mod record;
 pub mod records;
+pub mod settings;
 #[cfg(feature = "testing")]
 pub mod testing;
 
@@ -122,18 +125,19 @@ pub trait Settings {
     /// The live values.
     fn state(&self) -> &Self::State;
 
-    /// Set `key` to `value`.
+    /// Set `key` to `value`, in flash and then in the [`State`].
     ///
     /// # Errors
     ///
-    /// The store's: the flash failed, or the live values with this one would not fit a page.
+    /// The store's: the flash failed, the value is too long, or the live values with this one
+    /// would not fit a page. The [`State`] is left as it was.
     fn set(&mut self, key: Key, value: &[u8]) -> Result<(), Self::Error>;
 
-    /// Remove `key`.
+    /// Remove `key`, in flash and then in the [`State`].
     ///
     /// # Errors
     ///
-    /// The store's, if the flash fails.
+    /// The store's, if the flash fails. The [`State`] is left as it was.
     fn remove(&mut self, key: Key) -> Result<(), Self::Error>;
 }
 

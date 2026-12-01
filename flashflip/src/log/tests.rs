@@ -13,7 +13,8 @@ use std::vec;
 use std::vec::Vec;
 
 use super::*;
-use crate::testing::{TEARS, TestError, TestPages, at_every_step, block_on};
+use crate::testing::flaky::Flaky;
+use crate::testing::{TEARS, TestPages, at_every_step, block_on};
 use crate::{Log, Page, PagePair};
 
 /// The log's buffer: whole words at every write size tested.
@@ -229,38 +230,6 @@ fn across_many_flips_and_the_wrap() {
     assert!(read.len() >= 8, "{}", read.len());
     for (i, r) in read.iter().enumerate() {
         assert_eq!(r.as_slice(), (69_999 - i as u32).to_le_bytes());
-    }
-}
-
-/// Pages that fail the writes they're told to, with the power still on.
-#[derive(Clone)]
-struct Flaky<P> {
-    pages: P,
-    writes: usize,
-    fail: Vec<usize>,
-}
-
-impl<P: PagePair<Error = TestError>> PagePair for Flaky<P> {
-    type Error = TestError;
-    const WRITE_SIZE: usize = P::WRITE_SIZE;
-    fn page_size(&self) -> usize {
-        self.pages.page_size()
-    }
-    fn read(&mut self, page: Page, offset: usize, bytes: &mut [u8]) -> Result<(), TestError> {
-        self.pages.read(page, offset, bytes)
-    }
-    fn write(&mut self, page: Page, offset: usize, bytes: &[u8]) -> Result<(), TestError> {
-        self.writes += 1;
-        if self.fail.contains(&self.writes) {
-            // As a write the flash refused part way: the first word lands, and fails.
-            let w = P::WRITE_SIZE;
-            self.pages.write(page, offset, &bytes[..w])?;
-            return Err(TestError::NotAligned);
-        }
-        self.pages.write(page, offset, bytes)
-    }
-    fn erase(&mut self, page: Page) -> Result<(), TestError> {
-        self.pages.erase(page)
     }
 }
 
