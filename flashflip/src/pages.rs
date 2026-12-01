@@ -74,3 +74,25 @@ pub trait PagePair {
     /// The flash's.
     fn erase(&mut self, page: Page) -> Result<(), Self::Error>;
 }
+
+/// Borrowed pages are pages.
+impl<T: PagePair + ?Sized> PagePair for &mut T {
+    type Error = T::Error;
+    const WRITE_SIZE: usize = T::WRITE_SIZE;
+
+    fn page_size(&self) -> usize {
+        T::page_size(self)
+    }
+
+    fn read(&mut self, page: Page, offset: usize, bytes: &mut [u8]) -> Result<(), Self::Error> {
+        T::read(self, page, offset, bytes)
+    }
+
+    fn write(&mut self, page: Page, offset: usize, bytes: &[u8]) -> Result<(), Self::Error> {
+        T::write(self, page, offset, bytes)
+    }
+
+    fn erase(&mut self, page: Page) -> Result<(), Self::Error> {
+        T::erase(self, page)
+    }
+}

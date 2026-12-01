@@ -10,6 +10,7 @@
 //! - [`pages`]: the two pages a store keeps its data in ([`PagePair`]);
 //! - [`record`]: the record format;
 //! - [`records`]: records read out of a log into the caller's buffer, and the iterator over them;
+//! - [`log`]: the change log, [`log::ChangeLog`];
 //! - the traits a store implements: [`Log`] and [`Settings`], blocking, and their twins in
 //!   [`asynch`]; and [`State`], the caller's live values that [`Settings`] keeps;
 //! - [`Resume`]: whether a store may append, after a reboot, to a page written before it;
@@ -17,8 +18,8 @@
 //!   write to a word and can cut the power at any write or erase, and a driver that cuts it at
 //!   every one.
 //!
-//! The stores, a change log and settings (a small key-value store whose live values are in RAM),
-//! come in later releases. `flashflip-embedded-storage` puts the two pages on any NOR flash that
+//! The stores are [`log::ChangeLog`], a change log, and settings (a small key-value store whose
+//! live values are in RAM), to come. `flashflip-embedded-storage` puts the two pages on any NOR flash that
 //! implements `embedded-storage`.
 //!
 //! # What a store survives
@@ -37,7 +38,9 @@
 #[cfg(feature = "testing")]
 extern crate std;
 
+mod blocking;
 mod crc;
+pub mod log;
 pub mod pages;
 pub mod record;
 pub mod records;
@@ -160,6 +163,28 @@ pub mod asynch {
 
         /// As [`crate::PagePair::erase`].
         async fn erase(&mut self, page: Page) -> Result<(), Self::Error>;
+    }
+
+    /// Borrowed pages are pages.
+    impl<T: PagePair + ?Sized> PagePair for &mut T {
+        type Error = T::Error;
+        const WRITE_SIZE: usize = T::WRITE_SIZE;
+
+        fn page_size(&self) -> usize {
+            T::page_size(self)
+        }
+
+        async fn read(&mut self, page: Page, offset: usize, bytes: &mut [u8]) -> Result<(), Self::Error> {
+            T::read(self, page, offset, bytes).await
+        }
+
+        async fn write(&mut self, page: Page, offset: usize, bytes: &[u8]) -> Result<(), Self::Error> {
+            T::write(self, page, offset, bytes).await
+        }
+
+        async fn erase(&mut self, page: Page) -> Result<(), Self::Error> {
+            T::erase(self, page).await
+        }
     }
 
     /// As [`crate::Log`], async.

@@ -96,11 +96,15 @@ Which flash allows `Append` is an open question, settled by bench tests (see "Be
 
 ## Change log (`flashflip::log`)
 
-- `append(data)` adds a record. When the current page is full, the other page is erased and the record goes there. Nothing is copied.
-- `read_newest(skip, buf)` copies the newest records, after skipping `skip` of them, into a buffer the caller lends, newest first, as many as fit. It returns `Records`, a plain `Iterator` over slices of that buffer, which also says whether older records didn't fit. The reading, async or not, is done before the iteration starts, so the iteration is the same `Iterator` in both forms. Reading goes back through the current page and then the older one, and stops at the first gap in the sequence numbers. A gap means records an erase cut short; they aren't read.
-  - Records are read forward, so newest-first needs either a small stack of record offsets or a rescan per record. A page holds at most a few hundred records, and a rescan reads only their headers. The user chooses with a const generic: how many offsets to keep, 0 to rescan.
-- Nothing assumes the flash is memory-mapped: every read copies through `PagePair::read`. See "Mapped pages" for the borrowing iterator to come.
-- History kept: at least the current page, and up to a page more.
+`ChangeLog<P, N>` implements `Log` over blocking pages and `asynch::Log` over async ones, from one implementation: the store is written once, async, and its blocking form runs it over the blocking pages, which never leave a future pending. `N` is a buffer through which records are read and written in chunks of whole words, so a record may be longer than it.
+
+- `append(data)` adds a record. The first append after opening erases the page that doesn't hold the newest record and goes there (`EraseFirst`). Later ones follow it in the same page, a cursor in RAM moved on before each write. When the page is full, the other page is erased and the record goes there; nothing is copied.
+- A failed write (the flash's error, the power still on) sends the append to the other page, erased first, to try once more with the same record and sequence number. If both fail, the append returns the error and its sequence number isn't used again, since the record may be in flash after all.
+- `read_newest(skip, buf)` copies the newest records, after skipping `skip` of them, into a buffer the caller lends, newest first, as many as fit. It returns `Records`, a plain `Iterator` over slices of that buffer, which also says whether older records didn't fit. The reading, async or not, is done before the iteration starts, so the iteration is the same `Iterator` in both forms.
+- Reading goes back through the current page and then the older one, and stops at the first break in the sequence numbers: what an interrupted erase leaves is not read. A record found twice in a row (a retried append that had landed after all) is read once. The current page is the one whose last record is newer; on a tie (the same retried record in both), the one with more records.
+- Records are read forward, so newest first walks the headers of a page again for each record it reads: a page holds at most a few hundred records, and a read usually stops after a few.
+- History kept: at least the current page, and up to a page more. With `EraseFirst`, a session that appends once starts a page, so the history is then a record or two; `Resume::Append` will keep more.
+- Nothing assumes the flash is memory-mapped: every read copies through `PagePair::read`, and a read that fails ends a page's records. See "Mapped pages" for the borrowing iterator to come.
 - The log keeps no snapshot. A user that needs a fact to outlive a page appends it again.
 
 ## Settings (`flashflip::settings`)
@@ -137,6 +141,7 @@ The caller keeps its typed struct and its own encoding of each key's value. The 
 ## Size and RAM
 
 - Target: the log plus `Settings`, both async, in **2 KB or less** on thumbv6m at opt-level "z". A single-record prototype of this design measured 1.5 KB in the same setup.
+- Measured after phase 1: `ChangeLog`, async, opened, appended to and read back, about **3.7 KB** in that setup: about 0.9 KB to open (scanning), 0.9 KB to append, 1.2 KB to read back. Over the target: CI's budget is set from that measurement for now (4.5 KB for all `size/` measures), and the code is shrunk after the first release; see open question 3.
 - Measure it in CI with a build over an extern flash, so a change that grows it shows up.
 - RAM: one record buffer (the largest record, rounded up to a word), which can be the caller's, and a few words of cursor.
 - No `core::fmt` reachable from the crates' code, including from `unwrap` and `assert`: they return errors instead.
@@ -240,3 +245,4 @@ The results decide two things:
    - leave encoding to the caller;
    - an optional `minicbor` feature for parts with room;
    - a minimal CBOR subset of our own (integers, byte and text strings, arrays, maps).
+3. **Code size.** The log alone is about 3.7 KB against a 2 KB target for the log and settings together. Decided: release first with CI's budget set from what is measured, raised again for the settings, and shrink after the release. Places to look: `read_newest` walking the headers again for each record, and the size of the async state machines.

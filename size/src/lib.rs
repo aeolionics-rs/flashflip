@@ -11,7 +11,8 @@ use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 
 use embedded_storage_async::nor_flash::{ErrorType, NorFlash, NorFlashError, NorFlashErrorKind, ReadNorFlash};
-use flashflip::asynch::PagePair;
+use flashflip::asynch::{Log, PagePair};
+use flashflip::log::ChangeLog;
 use flashflip::record::{self, Kind};
 use flashflip::{Key, Page};
 use flashflip_embedded_storage::Pages;
@@ -86,4 +87,33 @@ pub extern "C" fn size_record(data: *const u8, len: usize) -> i32 {
         return -3;
     }
     record::check(&buf[..n]).map_or(-4, |(h, _)| i32::from(h.seq))
+}
+
+static mut LOG: Option<ChangeLog<Pages<F>, 32>> = None;
+
+/// The change log, async: opened, appended to, and its newest records read back.
+#[unsafe(no_mangle)]
+pub extern "C" fn size_log_open() -> i32 {
+    let Ok(pages) = Pages::new_async(F, [0, 4096]) else { return -1 };
+    let log = block_on(ChangeLog::open_async(pages));
+    unsafe { *core::ptr::addr_of_mut!(LOG) = Some(log) };
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn size_log_append(data: *const u8, len: usize) -> i32 {
+    let data = unsafe { core::slice::from_raw_parts(data, len) };
+    match unsafe { (*core::ptr::addr_of_mut!(LOG)).as_mut() } {
+        Some(log) => block_on(log.append(data)).map_or(-1, |()| 0),
+        None => -2,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn size_log_newest(out: *mut u8, len: usize) -> i32 {
+    let out = unsafe { core::slice::from_raw_parts_mut(out, len) };
+    match unsafe { (*core::ptr::addr_of_mut!(LOG)).as_mut() } {
+        Some(log) => block_on(log.read_newest(0, out)).map_or(-1, |records| records.count() as i32),
+        None => -2,
+    }
 }

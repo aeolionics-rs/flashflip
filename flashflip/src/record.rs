@@ -109,6 +109,13 @@ impl Header {
         })
     }
 
+    /// The header as written to flash.
+    pub(crate) fn to_bytes(self) -> [u8; HEADER] {
+        let mut bytes = [0; HEADER];
+        self.write(&mut bytes);
+        bytes
+    }
+
     fn write(self, bytes: &mut [u8]) {
         bytes[0] = ((self.kind as u8) << 4) | VERSION;
         bytes[1..3].copy_from_slice(&self.key.0.to_le_bytes());

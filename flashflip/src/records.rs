@@ -75,6 +75,27 @@ impl<'b> RecordsBuilder<'b> {
         true
     }
 
+    /// The space for the next record's data, `len` bytes, to fill in place: `None` if it doesn't
+    /// fit. The record is added only by [`commit`](Self::commit) with the same `len`.
+    pub fn slot(&mut self, len: usize) -> Option<&mut [u8]> {
+        if u16::try_from(len).is_err() || self.room().is_none_or(|room| room < len) {
+            return None;
+        }
+        Some(&mut self.buf[self.used + LENGTH..self.used + LENGTH + len])
+    }
+
+    /// Add the record whose `len` bytes of data were filled in through [`slot`](Self::slot).
+    /// Whether it was added: not if `len` doesn't fit, as [`slot`](Self::slot) would have said.
+    pub fn commit(&mut self, len: usize) -> bool {
+        let Ok(n) = u16::try_from(len) else { return false };
+        if self.room().is_none_or(|room| room < len) {
+            return false;
+        }
+        self.buf[self.used..self.used + LENGTH].copy_from_slice(&n.to_le_bytes());
+        self.used += LENGTH + len;
+        true
+    }
+
     /// The records added; `more` if the log holds older ones that weren't.
     #[must_use]
     pub fn finish(self, more: bool) -> Records<'b> {
@@ -114,6 +135,22 @@ mod tests {
         assert_eq!(records.next(), Some(&b"12345"[..]));
         assert_eq!(records.next(), Some(&b"1"[..]));
         assert_eq!(records.next(), None);
+    }
+
+    #[test]
+    fn a_slot_filled_in_place() {
+        let mut buf = [0u8; 12];
+        let mut b = RecordsBuilder::new(&mut buf);
+        b.slot(3).unwrap().copy_from_slice(b"abc");
+        assert!(b.commit(3));
+        // A slot not committed adds nothing.
+        b.slot(2).unwrap().copy_from_slice(b"zz");
+        assert!(b.slot(6).is_none());
+        assert!(!b.commit(6));
+        b.slot(1).unwrap().copy_from_slice(b"d");
+        assert!(b.commit(1));
+        let all: [&[u8]; 2] = [b"abc", b"d"];
+        assert!(b.finish(false).eq(all));
     }
 
     #[test]
