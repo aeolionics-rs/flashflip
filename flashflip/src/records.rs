@@ -4,7 +4,7 @@
 
 //! Records read out of a log into the caller's buffer, and the iterator over them.
 //!
-//! A log's [`read_newest`](crate::Log::read_newest) copies records out of flash into a buffer the
+//! A log's [`read_newest`](crate::log::ChangeLog::read_newest) copies records out of flash into a buffer the
 //! caller lends, newest first, as many as fit; [`Records`] then iterates over them as slices of
 //! that buffer. The reading is done, async or not, before the iteration starts, so the iteration
 //! is a plain [`Iterator`] either way. Nothing assumes the flash is memory-mapped.

@@ -11,7 +11,7 @@ use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 
 use embedded_storage_async::nor_flash::{ErrorType, NorFlash, NorFlashError, NorFlashErrorKind, ReadNorFlash};
-use flashflip::asynch::{Log, PagePair, Settings as _};
+use flashflip::asynch::PagePair;
 use flashflip::log::ChangeLog;
 use flashflip::record::{self, Kind};
 use flashflip::settings::Settings;
@@ -105,7 +105,7 @@ pub extern "C" fn size_log_open() -> i32 {
 pub extern "C" fn size_log_append(data: *const u8, len: usize) -> i32 {
     let data = unsafe { core::slice::from_raw_parts(data, len) };
     match unsafe { (*core::ptr::addr_of_mut!(LOG)).as_mut() } {
-        Some(log) => block_on(log.append(data)).map_or(-1, |()| 0),
+        Some(log) => block_on(log.append_async(data)).map_or(-1, |()| 0),
         None => -2,
     }
 }
@@ -114,7 +114,7 @@ pub extern "C" fn size_log_append(data: *const u8, len: usize) -> i32 {
 pub extern "C" fn size_log_newest(out: *mut u8, len: usize) -> i32 {
     let out = unsafe { core::slice::from_raw_parts_mut(out, len) };
     match unsafe { (*core::ptr::addr_of_mut!(LOG)).as_mut() } {
-        Some(log) => block_on(log.read_newest(0, out)).map_or(-1, |records| records.count() as i32),
+        Some(log) => block_on(log.read_newest_async(0, out)).count() as i32,
         None => -2,
     }
 }
@@ -155,7 +155,7 @@ pub extern "C" fn size_settings_open() -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn size_settings_set(key: u16, value: u32) -> i32 {
     match unsafe { (*core::ptr::addr_of_mut!(SETTINGS)).as_mut() } {
-        Some(settings) => block_on(settings.set(Key(key), &value.to_le_bytes())).map_or(-1, |()| 0),
+        Some(settings) => block_on(settings.set_async(Key(key), &value.to_le_bytes())).map_or(-1, |()| 0),
         None => -2,
     }
 }
@@ -163,7 +163,7 @@ pub extern "C" fn size_settings_set(key: u16, value: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn size_settings_remove(key: u16) -> i32 {
     match unsafe { (*core::ptr::addr_of_mut!(SETTINGS)).as_mut() } {
-        Some(settings) => block_on(settings.remove(Key(key))).map_or(-1, |()| 0),
+        Some(settings) => block_on(settings.remove_async(Key(key))).map_or(-1, |()| 0),
         None => -2,
     }
 }

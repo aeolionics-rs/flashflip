@@ -4,8 +4,10 @@
 
 //! A change log: records appended over time, read back newest first, in two pages.
 //!
-//! [`ChangeLog`] implements [`Log`](crate::Log) over blocking pages and
-//! [`asynch::Log`](crate::asynch::Log) over async ones, from one implementation.
+//! [`ChangeLog`] works over blocking pages ([`append`](ChangeLog::append),
+//! [`read_newest`](ChangeLog::read_newest)) and over async ones
+//! ([`append_async`](ChangeLog::append_async), [`read_newest_async`](ChangeLog::read_newest_async)),
+//! from one implementation.
 //!
 //! # How it works
 //!
@@ -33,7 +35,7 @@
 //!
 //! ```
 //! use flashflip::log::{ChangeLog, Error};
-//! use flashflip::{Log, PagePair};
+//! use flashflip::PagePair;
 //!
 //! /// Note a boot in the log, then count the boots it holds, a bufferful of records at a time.
 //! fn boot<P: PagePair>(pages: P) -> Result<usize, Error<P::Error>> {
@@ -43,7 +45,7 @@
 //!     let mut buf = [0; 64];
 //!     let (mut seen, mut boots) = (0, 0);
 //!     loop {
-//!         let records = log.read_newest(seen, &mut buf)?;
+//!         let records = log.read_newest(seen, &mut buf);
 //!         let more = records.more();
 //!         for data in records {
 //!             seen += 1;
@@ -118,6 +120,27 @@ impl<P: PagePair, const N: usize> ChangeLog<P, N> {
         let state = run(Io::<_, N>::new(Blocking(&mut pages), &mut buf).open());
         Self { pages, buf, state }
     }
+
+    /// Append a record holding `data`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Flash`] if the write failed on both pages; [`Error::DataTooLong`] if `data` is
+    /// longer than a record in one page can hold.
+    pub fn append(&mut self, data: &[u8]) -> Result<(), Error<P::Error>> {
+        run(Io::<_, N>::new(Blocking(&mut self.pages), &mut self.buf).append(&mut self.state, data))
+    }
+
+    /// The newest records, newest first, read into `buf` after skipping the `skip` newest: as
+    /// many as fit. Each takes [`records::LENGTH`](crate::records::LENGTH) bytes besides its data.
+    /// If older records didn't fit, [`Records::more`] says so, and a read with a larger `skip` gets
+    /// them; a `buf` too short for the next record gets none, and `more`.
+    ///
+    /// The records are copied out of flash: nothing assumes it is memory-mapped. A read that
+    /// fails ends the records there, as it does at open.
+    pub fn read_newest<'b>(&mut self, skip: usize, buf: &'b mut [u8]) -> Records<'b> {
+        run(Io::<_, N>::new(Blocking(&mut self.pages), &mut self.buf).read_newest(skip, buf))
+    }
 }
 
 impl<P: Pages, const N: usize> ChangeLog<P, N> {
@@ -127,29 +150,20 @@ impl<P: Pages, const N: usize> ChangeLog<P, N> {
         let state = Io::<_, N>::new(&mut pages, &mut buf).open().await;
         Self { pages, buf, state }
     }
-}
 
-impl<P: PagePair, const N: usize> crate::Log for ChangeLog<P, N> {
-    type Error = Error<P::Error>;
-
-    fn append(&mut self, data: &[u8]) -> Result<(), Self::Error> {
-        run(Io::<_, N>::new(Blocking(&mut self.pages), &mut self.buf).append(&mut self.state, data))
-    }
-
-    fn read_newest<'b>(&mut self, skip: usize, buf: &'b mut [u8]) -> Result<Records<'b>, Self::Error> {
-        Ok(run(Io::<_, N>::new(Blocking(&mut self.pages), &mut self.buf).read_newest(skip, buf)))
-    }
-}
-
-impl<P: Pages, const N: usize> crate::asynch::Log for ChangeLog<P, N> {
-    type Error = Error<P::Error>;
-
-    async fn append(&mut self, data: &[u8]) -> Result<(), Self::Error> {
+    /// As [`ChangeLog::append`], on async pages.
+    ///
+    /// # Errors
+    ///
+    /// As [`ChangeLog::append`].
+    pub async fn append_async(&mut self, data: &[u8]) -> Result<(), Error<P::Error>> {
         Io::<_, N>::new(&mut self.pages, &mut self.buf).append(&mut self.state, data).await
     }
 
-    async fn read_newest<'b>(&mut self, skip: usize, buf: &'b mut [u8]) -> Result<Records<'b>, Self::Error> {
-        Ok(Io::<_, N>::new(&mut self.pages, &mut self.buf).read_newest(skip, buf).await)
+    /// As [`ChangeLog::read_newest`], on async pages: the reading is async, the iteration that
+    /// follows isn't.
+    pub async fn read_newest_async<'b>(&mut self, skip: usize, buf: &'b mut [u8]) -> Records<'b> {
+        Io::<_, N>::new(&mut self.pages, &mut self.buf).read_newest(skip, buf).await
     }
 }
 

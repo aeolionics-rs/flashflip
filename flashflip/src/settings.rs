@@ -5,8 +5,9 @@
 //! Settings: a small key-value store in two pages, whose live values are the caller's own
 //! [`State`] in RAM.
 //!
-//! [`Settings`] implements [`crate::Settings`] over blocking pages and
-//! [`asynch::Settings`](crate::asynch::Settings) over async ones, from one implementation.
+//! [`Settings`] works over blocking pages ([`set`](Settings::set), [`remove`](Settings::remove)) and
+//! over async ones ([`set_async`](Settings::set_async), [`remove_async`](Settings::remove_async)),
+//! from one implementation.
 //!
 //! # How it works
 //!
@@ -15,7 +16,7 @@
 //!   written leaves the other page in charge, which still holds every value.
 //! - **Opening only reads.** It finds the newest page with a commit record and applies its
 //!   records to the [`State`] in order: the snapshot, then each change after it.
-//! - **A change** (a [`set`](crate::Settings::set) or a [`remove`](crate::Settings::remove)) is one
+//! - **A change** (a [`set`](Settings::set) or a [`remove`](Settings::remove)) is one
 //!   record after the last in the page. The first change after opening, a change that doesn't fit
 //!   the page, or one whose write failed goes to the other page instead, erased first: a snapshot
 //!   of the values with the change made, then the commit record. A failed write is tried once
@@ -41,7 +42,7 @@
 //!
 //! ```
 //! use flashflip::settings::{Error, Settings};
-//! use flashflip::{Key, PagePair, Settings as _, State};
+//! use flashflip::{Key, PagePair, State};
 //!
 //! const VOLUME: Key = Key(1);
 //!
@@ -129,6 +130,11 @@ pub struct Settings<P, S, const N: usize> {
 }
 
 impl<P, S, const N: usize> Settings<P, S, N> {
+    /// The live values.
+    pub fn state(&self) -> &S {
+        &self.state
+    }
+
     /// The pages and the live values, back.
     pub fn into_inner(self) -> (P, S) {
         (self.pages, self.state)
@@ -151,6 +157,30 @@ impl<P: PagePair, S: State, const N: usize> Settings<P, S, N> {
         let cursor = run(Io::<_, N>::new(Blocking(&mut pages), &mut buf).replay(&mut state));
         Self { pages, buf, state, cursor }
     }
+
+    /// Set `key` to `value`, in flash and then in the [`State`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Flash`] if the write failed on both pages; [`Error::DataTooLong`],
+    /// [`Error::Full`] or [`Error::Unread`] as they say. The [`State`] is left as it was.
+    pub fn set(&mut self, key: Key, value: &[u8]) -> Result<(), Error<P::Error>> {
+        run(Io::<_, N>::new(Blocking(&mut self.pages), &mut self.buf).change(&mut self.cursor, &self.state, key, Some(value)))?;
+        self.state.apply(key, Some(value));
+        Ok(())
+    }
+
+    /// Remove `key`, in flash and then in the [`State`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Flash`] if the write failed on both pages; [`Error::Unread`] as it says. The
+    /// [`State`] is left as it was.
+    pub fn remove(&mut self, key: Key) -> Result<(), Error<P::Error>> {
+        run(Io::<_, N>::new(Blocking(&mut self.pages), &mut self.buf).change(&mut self.cursor, &self.state, key, None))?;
+        self.state.apply(key, None);
+        Ok(())
+    }
 }
 
 impl<P: Pages, S: State, const N: usize> Settings<P, S, N> {
@@ -160,44 +190,24 @@ impl<P: Pages, S: State, const N: usize> Settings<P, S, N> {
         let cursor = Io::<_, N>::new(&mut pages, &mut buf).replay(&mut state).await;
         Self { pages, buf, state, cursor }
     }
-}
 
-impl<P: PagePair, S: State, const N: usize> crate::Settings for Settings<P, S, N> {
-    type State = S;
-    type Error = Error<P::Error>;
-
-    fn state(&self) -> &S {
-        &self.state
-    }
-
-    fn set(&mut self, key: Key, value: &[u8]) -> Result<(), Self::Error> {
-        run(Io::<_, N>::new(Blocking(&mut self.pages), &mut self.buf).change(&mut self.cursor, &self.state, key, Some(value)))?;
-        self.state.apply(key, Some(value));
-        Ok(())
-    }
-
-    fn remove(&mut self, key: Key) -> Result<(), Self::Error> {
-        run(Io::<_, N>::new(Blocking(&mut self.pages), &mut self.buf).change(&mut self.cursor, &self.state, key, None))?;
-        self.state.apply(key, None);
-        Ok(())
-    }
-}
-
-impl<P: Pages, S: State, const N: usize> crate::asynch::Settings for Settings<P, S, N> {
-    type State = S;
-    type Error = Error<P::Error>;
-
-    fn state(&self) -> &S {
-        &self.state
-    }
-
-    async fn set(&mut self, key: Key, value: &[u8]) -> Result<(), Self::Error> {
+    /// As [`Settings::set`], on async pages.
+    ///
+    /// # Errors
+    ///
+    /// As [`Settings::set`].
+    pub async fn set_async(&mut self, key: Key, value: &[u8]) -> Result<(), Error<P::Error>> {
         Io::<_, N>::new(&mut self.pages, &mut self.buf).change(&mut self.cursor, &self.state, key, Some(value)).await?;
         self.state.apply(key, Some(value));
         Ok(())
     }
 
-    async fn remove(&mut self, key: Key) -> Result<(), Self::Error> {
+    /// As [`Settings::remove`], on async pages.
+    ///
+    /// # Errors
+    ///
+    /// As [`Settings::remove`].
+    pub async fn remove_async(&mut self, key: Key) -> Result<(), Error<P::Error>> {
         Io::<_, N>::new(&mut self.pages, &mut self.buf).change(&mut self.cursor, &self.state, key, None).await?;
         self.state.apply(key, None);
         Ok(())

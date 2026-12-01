@@ -12,8 +12,8 @@
 //! - [`records`]: records read out of a log into the caller's buffer, and the iterator over them;
 //! - [`log`]: the change log, [`log::ChangeLog`];
 //! - [`settings`]: settings, [`settings::Settings`];
-//! - the traits a store implements: [`Log`] and [`Settings`], blocking, and their twins in
-//!   [`asynch`]; and [`State`], the caller's live values that [`Settings`] keeps;
+//! - [`State`], the caller's live values that [`settings::Settings`] keeps;
+//! - [`asynch`]: the pages' trait again, for async flash;
 //! - with the `testing` feature, the `testing` module: two pages of RAM flash that refuse a second
 //!   write to a word and can cut the power at any write or erase, and a driver that cuts it at
 //!   every one.
@@ -54,7 +54,7 @@ pub use pages::{Page, PagePair};
 pub use record::Key;
 pub use records::Records;
 
-/// The live values a [`Settings`] store keeps: the caller's own, in whatever form it likes. The
+/// The live values a [`settings::Settings`] store keeps: the caller's own, in whatever form it likes. The
 /// store sees each value as bytes.
 pub trait State {
     /// `key`'s value as read back, at open or after a change: `None` once it's removed.
@@ -68,63 +68,13 @@ pub trait State {
     fn value(&self, key: Key, buf: &mut [u8]) -> Option<usize>;
 }
 
-/// A change log, blocking: records appended over time and read back newest first. [`log`] has an
-/// example.
-pub trait Log {
-    type Error;
-
-    /// Append a record holding `data`.
-    ///
-    /// # Errors
-    ///
-    /// The store's: the flash failed, or the data is longer than a record can be.
-    fn append(&mut self, data: &[u8]) -> Result<(), Self::Error>;
-
-    /// The newest records, newest first, read into `buf` after skipping the `skip` newest: as
-    /// many as fit. Each takes [`records::LENGTH`] bytes besides its data. If older records didn't
-    /// fit, [`Records::more`] says so, and a read with a larger `skip` gets them.
-    ///
-    /// The records are copied out of flash: nothing assumes it is memory-mapped.
-    ///
-    /// # Errors
-    ///
-    /// The store's, if the flash fails.
-    fn read_newest<'b>(&mut self, skip: usize, buf: &'b mut [u8]) -> Result<Records<'b>, Self::Error>;
-}
-
-/// A small key-value store whose live values are a [`State`] in RAM, blocking. [`settings`] has
-/// an example.
-pub trait Settings {
-    type State: State;
-    type Error;
-
-    /// The live values.
-    fn state(&self) -> &Self::State;
-
-    /// Set `key` to `value`, in flash and then in the [`State`].
-    ///
-    /// # Errors
-    ///
-    /// The store's: the flash failed, the value is too long, or the live values with this one
-    /// would not fit a page. The [`State`] is left as it was.
-    fn set(&mut self, key: Key, value: &[u8]) -> Result<(), Self::Error>;
-
-    /// Remove `key`, in flash and then in the [`State`].
-    ///
-    /// # Errors
-    ///
-    /// The store's, if the flash fails. The [`State`] is left as it was.
-    fn remove(&mut self, key: Key) -> Result<(), Self::Error>;
-}
-
-/// The traits again, async: for flash on `embedded-storage-async`, so that an erase waits without
-/// blocking.
+/// The pages' trait again, async: for flash on `embedded-storage-async`, so that an erase waits
+/// without blocking.
 pub mod asynch {
     // The futures are as Send as the flash's; an executor on one core needs no more.
     #![allow(async_fn_in_trait)]
 
     pub use crate::pages::Page;
-    use crate::{Key, Records, State};
 
     /// Two pages, async: as [`crate::PagePair`].
     pub trait PagePair {
@@ -165,31 +115,5 @@ pub mod asynch {
         async fn erase(&mut self, page: Page) -> Result<(), Self::Error> {
             T::erase(self, page).await
         }
-    }
-
-    /// As [`crate::Log`], async.
-    pub trait Log {
-        type Error;
-
-        /// As [`crate::Log::append`].
-        async fn append(&mut self, data: &[u8]) -> Result<(), Self::Error>;
-
-        /// As [`crate::Log::read_newest`]: the reading is async, the iteration that follows isn't.
-        async fn read_newest<'b>(&mut self, skip: usize, buf: &'b mut [u8]) -> Result<Records<'b>, Self::Error>;
-    }
-
-    /// As [`crate::Settings`], async.
-    pub trait Settings {
-        type State: State;
-        type Error;
-
-        /// As [`crate::Settings::state`].
-        fn state(&self) -> &Self::State;
-
-        /// As [`crate::Settings::set`].
-        async fn set(&mut self, key: Key, value: &[u8]) -> Result<(), Self::Error>;
-
-        /// As [`crate::Settings::remove`].
-        async fn remove(&mut self, key: Key) -> Result<(), Self::Error>;
     }
 }

@@ -16,7 +16,7 @@ use std::vec::Vec;
 use super::*;
 use crate::testing::flaky::Flaky;
 use crate::testing::{TEARS, TestPages, at_every_step, block_on};
-use crate::{Page, PagePair, Settings as _};
+use crate::{Page, PagePair};
 
 /// The store's buffer: whole words at every write size tested.
 const N: usize = 64;
@@ -351,18 +351,17 @@ fn a_flip_that_fails_part_way_keeps_the_snapshot_before() {
 /// The async store is the same store: the same records in the same flash.
 #[test]
 fn async_and_blocking_settings_agree() {
-    use crate::asynch::Settings as AsyncSettings;
     let mut blocking = open(TestPages::<16, 256>::new());
     let mut nonblocking = block_on(super::Settings::<_, _, N>::open_async(TestPages::<16, 256>::new(), Map::default()));
     for n in 0..60 {
         let (key, value) = change(n);
         make(&mut blocking, key, value.as_deref()).unwrap();
         match value {
-            Some(value) => block_on(AsyncSettings::set(&mut nonblocking, key, &value)).unwrap(),
-            None => block_on(AsyncSettings::remove(&mut nonblocking, key)).unwrap(),
+            Some(value) => block_on(nonblocking.set_async(key, &value)).unwrap(),
+            None => block_on(nonblocking.remove_async(key)).unwrap(),
         }
     }
-    assert_eq!(crate::Settings::state(&blocking), AsyncSettings::state(&nonblocking));
+    assert_eq!(blocking.state(), nonblocking.state());
     let ((a, _), (b, _)) = (blocking.into_inner(), nonblocking.into_inner());
     for page in [Page::A, Page::B] {
         assert_eq!(a.bytes(page), b.bytes(page));

@@ -15,7 +15,7 @@ use std::vec::Vec;
 use super::*;
 use crate::testing::flaky::Flaky;
 use crate::testing::{TEARS, TestPages, at_every_step, block_on};
-use crate::{Log, Page, PagePair};
+use crate::{Page, PagePair};
 
 /// The log's buffer: whole words at every write size tested.
 const N: usize = 64;
@@ -31,7 +31,7 @@ fn record(n: u32) -> Vec<u8> {
 /// Every record the log reads back, newest first.
 fn newest<P: PagePair>(log: &mut ChangeLog<P, N>) -> Vec<Vec<u8>> {
     let mut buf = vec![0; 16 * 1024];
-    let records = log.read_newest(0, &mut buf).unwrap_or_else(|_| panic!("reads"));
+    let records = log.read_newest(0, &mut buf);
     assert!(!records.more());
     records.map(<[u8]>::to_vec).collect()
 }
@@ -209,12 +209,12 @@ fn reads_in_parts() {
         log.append(&[n; 3]).unwrap();
     }
     let mut buf = [0; 12];
-    let records = log.read_newest(0, &mut buf).unwrap();
+    let records = log.read_newest(0, &mut buf);
     assert!(records.more());
     assert_eq!(records.collect::<Vec<_>>(), [&[9; 3][..], &[8; 3]]);
-    let records = log.read_newest(2, &mut buf).unwrap();
+    let records = log.read_newest(2, &mut buf);
     assert_eq!(records.collect::<Vec<_>>(), [&[7; 3][..], &[6; 3]]);
-    let records = log.read_newest(9, &mut buf).unwrap();
+    let records = log.read_newest(9, &mut buf);
     assert!(!records.more());
     assert_eq!(records.collect::<Vec<_>>(), [&[0; 3][..]]);
 }
@@ -263,16 +263,15 @@ fn a_failed_write_is_tried_again_elsewhere() {
 /// The async log is the same log: the same records in the same flash.
 #[test]
 fn async_and_blocking_logs_agree() {
-    use crate::asynch::Log as AsyncLog;
     let mut blocking = ChangeLog::<_, N>::open(TestPages::<16, 256>::new());
     let mut nonblocking = block_on(ChangeLog::<_, N>::open_async(TestPages::<16, 256>::new()));
     for n in 0..40 {
         let r = record(n);
-        Log::append(&mut blocking, &r).unwrap();
-        block_on(AsyncLog::append(&mut nonblocking, &r)).unwrap();
+        blocking.append(&r).unwrap();
+        block_on(nonblocking.append_async(&r)).unwrap();
     }
     let mut buf = [0; 4096];
-    let read: Vec<Vec<u8>> = block_on(AsyncLog::read_newest(&mut nonblocking, 0, &mut buf)).unwrap().map(<[u8]>::to_vec).collect();
+    let read: Vec<Vec<u8>> = block_on(nonblocking.read_newest_async(0, &mut buf)).map(<[u8]>::to_vec).collect();
     assert_eq!(read, newest(&mut blocking));
     let (a, b) = (blocking.into_inner(), nonblocking.into_inner());
     for page in [Page::A, Page::B] {

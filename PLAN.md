@@ -30,7 +30,7 @@ One workspace, all `no_std`, MIT OR Apache-2.0.
 
 | Crate | What it holds |
 |---|---|
-| `flashflip` | The pages' contract (`PagePair`, blocking and async), the record format, the traits (`Log`, `Settings`, `State`), the resume policy, the CRC, and the stores themselves as modules: `log` and `settings`. The machinery the two stores share (scanning a page, finding the current one, the cursor, flipping) stays private to the crate. No dependencies and no `alloc`. Behind its `testing` feature, the test pages and the power-cut driver (see "Tests"). |
+| `flashflip` | The pages' contract (`PagePair`, blocking and async), the record format, the caller's `State` trait, the CRC, and the stores themselves as modules: `log` and `settings`. The machinery the two stores share (scanning a page, finding the current one, the cursor, flipping) stays private to the crate. No dependencies and no `alloc`. Behind its `testing` feature, the test pages and the power-cut driver (see "Tests"). |
 | `flashflip-embedded-storage` | The bridge to `embedded-storage`: `Pages<F>`, two pages of any `NorFlash` (blocking or async). |
 
 `flashflip` doesn't depend on `embedded-storage`. It speaks in pages and offsets within a page, all `usize`; `embedded-storage`'s `u32` flash offsets beside its `usize` sizes stay in the bridge. A HAL with a flash API of its own can implement `PagePair` directly.
@@ -96,7 +96,7 @@ Which flash allows `Append` is an open question, settled by bench tests (see "Be
 
 ## Change log (`flashflip::log`)
 
-`ChangeLog<P, N>` implements `Log` over blocking pages and `asynch::Log` over async ones, from one implementation: the store is written once, async, and its blocking form runs it over the blocking pages, which never leave a future pending. `N` is a buffer through which records are read and written in chunks of whole words, so a record may be longer than it.
+`ChangeLog<P, N>` works over blocking pages (`append`, `read_newest`) and async ones (`append_async`, `read_newest_async`), from one implementation: the store is written once, async, and its blocking form runs it over the blocking pages, which never leave a future pending. `N` is a buffer through which records are read and written in chunks of whole words, so a record may be longer than it.
 
 - `append(data)` adds a record. The first append after opening erases the page that doesn't hold the newest record and goes there (`EraseFirst`). Later ones follow it in the same page, a cursor in RAM moved on before each write. When the page is full, the other page is erased and the record goes there; nothing is copied.
 - A failed write (the flash's error, the power still on) sends the append to the other page, erased first, to try once more with the same record and sequence number. If both fail, the append returns the error and its sequence number isn't used again, since the record may be in flash after all.
@@ -109,7 +109,7 @@ Which flash allows `Append` is an open question, settled by bench tests (see "Be
 
 ## Settings (`flashflip::settings`)
 
-`Settings<P, S, N>` implements `Settings` over blocking pages and `asynch::Settings` over async ones, from one implementation, as the log does. It is a log plus one rule: **every page starts with a complete snapshot.**
+`Settings<P, S, N>` works over blocking pages (`set`, `remove`) and async ones (`set_async`, `remove_async`), from one implementation, as the log does. It is a log plus one rule: **every page starts with a complete snapshot.**
 
 - A snapshot is a data record for every key that has a value, then a commit record. A page without a commit record is ignored at open, so a cut anywhere in a snapshot leaves the other page in charge, and it still holds every value.
 - At open, the state is the newest committed page's records applied in order: the snapshot, then each change after the commit.
@@ -232,6 +232,7 @@ The results decide two things:
 - Two pages only, small data only.
 - One record format and one log under both the change log and settings. Settings snapshot on every page they open: the values with the change made, then the commit (2026-12-01).
 - Settings read and write each record whole through their buffer, so `N` bounds a value; a store that couldn't read every value at open makes no changes (2026-12-01).
+- No traits for the stores: each has one implementation, and a low-RAM store would need another shape of trait anyway. Their methods are inherent, the async ones with an `_async` suffix, as `open_async` has. A trait can come when a second store needs one (2026-12-01).
 - Open never writes, and no page holding the newest complete state is ever erased.
 - A failed write flips to the other page, and read errors are taken as invalid records.
 - The default resume policy is `EraseFirst`; `Append` is opt-in. `Resume` stays out of the API until `Append` exists, and the builder behind `Records` is private (2026-12-01).
