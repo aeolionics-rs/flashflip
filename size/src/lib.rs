@@ -1,0 +1,89 @@
+// SPDX-FileCopyrightText: 2026 Aeolionics, LLC
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! What a firmware links: each entry point uses one part of the crates, over an extern flash of
+//! 2 KB pages and 2-byte words. `measure.py` adds up the code.
+
+#![no_std]
+
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
+
+use embedded_storage_async::nor_flash::{ErrorType, NorFlash, NorFlashError, NorFlashErrorKind, ReadNorFlash};
+use flashflip::asynch::PagePair;
+use flashflip::record::{self, Kind};
+use flashflip::{Key, Page};
+use flashflip_embedded_storage::Pages;
+
+unsafe extern "C" {
+    fn flash_read(offset: u32, bytes: *mut u8, len: usize) -> i32;
+    fn flash_write(offset: u32, bytes: *const u8, len: usize) -> i32;
+    fn flash_erase(from: u32, to: u32) -> i32;
+}
+
+#[derive(Debug)]
+pub struct E;
+
+impl NorFlashError for E {
+    fn kind(&self) -> NorFlashErrorKind {
+        NorFlashErrorKind::Other
+    }
+}
+
+pub struct F;
+
+impl ErrorType for F {
+    type Error = E;
+}
+
+impl ReadNorFlash for F {
+    const READ_SIZE: usize = 1;
+    async fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), E> {
+        if unsafe { flash_read(offset, bytes.as_mut_ptr(), bytes.len()) } == 0 { Ok(()) } else { Err(E) }
+    }
+    fn capacity(&self) -> usize {
+        8192
+    }
+}
+
+impl NorFlash for F {
+    const WRITE_SIZE: usize = 2;
+    const ERASE_SIZE: usize = 2048;
+    async fn erase(&mut self, from: u32, to: u32) -> Result<(), E> {
+        if unsafe { flash_erase(from, to) } == 0 { Ok(()) } else { Err(E) }
+    }
+    async fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), E> {
+        if unsafe { flash_write(offset, bytes.as_ptr(), bytes.len()) } == 0 { Ok(()) } else { Err(E) }
+    }
+}
+
+fn block_on<T>(future: impl Future<Output = T>) -> T {
+    let mut future = pin!(future);
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+            return value;
+        }
+    }
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    loop {}
+}
+
+static mut BUF: [u8; 64] = [0; 64];
+
+/// The record format: one record encoded, written and read back.
+#[unsafe(no_mangle)]
+pub extern "C" fn size_record(data: *const u8, len: usize) -> i32 {
+    let buf = unsafe { &mut *core::ptr::addr_of_mut!(BUF) };
+    let data = unsafe { core::slice::from_raw_parts(data, len) };
+    let Ok(mut pages) = Pages::new_async(F, [0, 4096]) else { return -1 };
+    let Ok(n) = record::encode(Kind::Data, Key(1), 2, data, 2, buf) else { return -2 };
+    if block_on(pages.write(Page::A, 0, &buf[..n])).is_err() || block_on(pages.read(Page::A, 0, &mut buf[..n])).is_err() {
+        return -3;
+    }
+    record::check(&buf[..n]).map_or(-4, |(h, _)| i32::from(h.seq))
+}

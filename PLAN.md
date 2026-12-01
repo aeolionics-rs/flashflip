@@ -8,7 +8,7 @@ In scope:
 - **A change log.** A sequence of events appended over time and read back newest first. A reader replays them to decide something; for example, a bootloader working out which image to start.
 - **Settings.** A small key-value store that is read at random and changed now and then: a device's address, its configuration records. The live values are kept in RAM, rebuilt at open from the log.
 
-Out of scope: file systems, large key-value stores across many pages, wear levelling over more than two pages, data larger than about half a page.
+Out of scope: file systems, large key-value stores across many pages, wear levelling over more than two pages, data larger than about half a page, and pages on two flash controllers.
 
 ## What it must survive
 
@@ -18,7 +18,7 @@ Out of scope: file systems, large key-value stores across many pages, wear level
    - wholly written.
 2. **Write-once words.** On flash with ECC, each word takes one write between erases, and a second write is refused. `embedded-storage`'s `NorFlash::write` forbids a second write on every flash; only `MultiwriteNorFlash` allows one. So "this word reads 0xFF, so it's free" is never safe to assume.
 3. **An interrupted erase.** It can leave the page holding any mix of old bits and erased bits. An erase does not run in address order.
-4. **A read error.** Reading a torn word may report an uncorrectable ECC error instead of returning data. The record is then taken as invalid, not the whole store.
+4. **A read error.** Reading a torn word may report an uncorrectable ECC error instead of returning data. The record is then taken as invalid, not the whole store. That needs the flash's driver to return the error from `read`, not fault: see "ECC errors on read".
 
 What a power cut may cost: **at most the change being written.** No window may lose more. In particular:
 - open never writes;
@@ -30,27 +30,29 @@ One workspace, all `no_std`, MIT OR Apache-2.0.
 
 | Crate | What it holds |
 |---|---|
-| `flashflip` | The shared API: the two pages, the record format, the traits (`Log`, `Settings`, `State`), the resume policy, the CRC. No `alloc`. Behind its `testing` feature, the test flash and the power-cut driver (see "Tests"). |
-| `flashflip-log` | The change log. |
-| `flashflip-settings` | `Settings`, on the log. |
+| `flashflip` | The pages' contract (`PagePair`, blocking and async), the record format, the traits (`Log`, `Settings`, `State`), the resume policy, the CRC, and the stores themselves as modules: `log` and `settings`. The machinery the two stores share (scanning a page, finding the current one, the cursor, flipping) stays private to the crate. No dependencies and no `alloc`. Behind its `testing` feature, the test pages and the power-cut driver (see "Tests"). |
+| `flashflip-embedded-storage` | The bridge to `embedded-storage`: `Pages<F>`, two pages of any `NorFlash` (blocking or async). |
 
-Each implementation comes in two forms:
-- **blocking**, on `embedded-storage`;
-- **async**, on `embedded-storage-async`, so that an erase (some tens of milliseconds) waits without blocking.
+`flashflip` doesn't depend on `embedded-storage`. It speaks in pages and offsets within a page, all `usize`; `embedded-storage`'s `u32` flash offsets beside its `usize` sizes stay in the bridge. A HAL with a flash API of its own can implement `PagePair` directly.
+
+Each store comes in two forms:
+- **blocking**, on `PagePair`;
+- **async**, on `asynch::PagePair`, so that an erase (some tens of milliseconds) waits without blocking.
 
 The two forms share the record format and the logic that decides where things go. Neither form owns anything the other doesn't.
 
 ## The pages
 
-`Pages<A, B>` is two pages, each on its own flash: `A` and `B` are each a `NorFlash` with an offset that starts an erase unit. They may be:
-- one controller, two offsets (`A` and `B` the same type, two handles to it, or one shared through a borrow);
-- two banks or regions of one part;
-- two controllers: internal flash and an external SPI NOR, say.
+A store keeps its data in a `PagePair`: two pages of one erase unit each, read, written and erased by offset within the page. `flashflip-embedded-storage`'s `Pages<F>` is two offsets within memory managed by one flash controller: `F` is a `NorFlash` (blocking or async). The pages can be anywhere in the flash, apart or adjacent.
 
-Rules for the two pages:
-- **Size:** the store uses the smaller page's size.
-- **Write size:** records are padded to the larger of the two write sizes, so a record written to either page fills whole words of both. Write sizes are powers of two.
-- **Which page is current** comes from the records in it, never from where the page is. That keeps the store indifferent to a bank swap that changes where the two pages appear.
+- **Reserve the pages for the store.** Nothing in `embedded-storage` or the HALs says a range of flash belongs to one user. Keep everything else off them: shrink the program's region in the linker script, give them a partition of their own in a partition table, or keep other partitions' ranges clear of them.
+- **The rest of the flash can stay in use.** `F` can be the flash itself, `&mut` to it while the store lives, or a partition of a flash that other services share (embassy-embedded-hal's `Partition` or `BlockingPartition`), over the whole flash or over a range holding both pages. The store only touches its two pages, and refuses any access past either one's end.
+- **A and B are names for the two offsets, nothing more.** Which page is current comes from the records in it, never from where the page is. On parts whose flash panels can swap places (PIC32CK, dual-bank STM32 and others), the pages can appear at each other's addresses after a swap. The store doesn't mind, provided that:
+  - the two pages are at the **same offset within each panel**, so that both mappings show the same two physical pages;
+  - the panels are **swapped only while no store is open**, at boot, say;
+  - whatever rewrites a panel (an updater, say) erases it page by page and leaves the store's page alone.
+
+Out of scope for now: pages on two controllers, or reached through two handles (two banks' region handles, two partitions, internal flash and an external SPI NOR). `PagePair` is public, so a user can implement it for such a layout; a `SplitPages` can come back when there is a need for it.
 
 ## Record format
 
@@ -92,15 +94,16 @@ A log written at every boot should use `Append` where the flash allows it. With 
 
 Which flash allows `Append` is an open question, settled by bench tests (see "Bench tests").
 
-## Change log (`flashflip-log`)
+## Change log (`flashflip::log`)
 
 - `append(data)` adds a record. When the current page is full, the other page is erased and the record goes there. Nothing is copied.
-- `newest_first()` yields the records back from the newest, through the current page and then the older one. It stops at the first gap in the sequence numbers. A gap means records an erase cut short; they aren't read.
-  - Records are read forward, so newest-first needs either a small stack of record offsets, or a rescan per record. A page holds at most a few hundred records, so a rescan is acceptable on memory-mapped flash. The user chooses with a const generic: how many offsets to keep, 0 to rescan.
+- `read_newest(skip, buf)` copies the newest records, after skipping `skip` of them, into a buffer the caller lends, newest first, as many as fit. It returns `Records`, a plain `Iterator` over slices of that buffer, which also says whether older records didn't fit. The reading, async or not, is done before the iteration starts, so the iteration is the same `Iterator` in both forms. Reading goes back through the current page and then the older one, and stops at the first gap in the sequence numbers. A gap means records an erase cut short; they aren't read.
+  - Records are read forward, so newest-first needs either a small stack of record offsets or a rescan per record. A page holds at most a few hundred records, and a rescan reads only their headers. The user chooses with a const generic: how many offsets to keep, 0 to rescan.
+- Nothing assumes the flash is memory-mapped: every read copies through `PagePair::read`. See "Mapped pages" for the borrowing iterator to come.
 - History kept: at least the current page, and up to a page more.
 - The log keeps no snapshot. A user that needs a fact to outlive a page appends it again.
 
-## Settings (`flashflip-settings`)
+## Settings (`flashflip::settings`)
 
 `Settings` is a log plus one rule: **every page starts with a complete snapshot.** A page that is opened, either at a flip or by `EraseFirst`, is filled like this:
 
@@ -133,16 +136,16 @@ The caller keeps its typed struct and its own encoding of each key's value. The 
 
 ## Size and RAM
 
-- Target: `flashflip-log` plus `Settings`, both async, in **2 KB or less** on thumbv6m at opt-level "z". A single-record prototype of this design measured 1.5 KB in the same setup.
+- Target: the log plus `Settings`, both async, in **2 KB or less** on thumbv6m at opt-level "z". A single-record prototype of this design measured 1.5 KB in the same setup.
 - Measure it in CI with a build over an extern flash, so a change that grows it shows up.
 - RAM: one record buffer (the largest record, rounded up to a word), which can be the caller's, and a few words of cursor.
 - No `core::fmt` reachable from the crates' code, including from `unwrap` and `assert`: they return errors instead.
 
 ## Tests
 
-The test flash and driver live in `flashflip` behind the `testing` feature (which takes `std`). The implementation crates take `flashflip` with that feature as a dev-dependency. Users can test their own code on the same flash.
+The test pages and driver live in `flashflip` behind the `testing` feature (which takes `std`), and the stores' tests use them. Users can test their own code on the same pages.
 
-The test flash implements `NorFlash` and its async twin:
+`TestPages` implements `PagePair` and its async twin:
 
 - **Second writes.** A second write to any word between erases is refused and counted as a violation. A word counts as written once a write starts on it, however it reads afterwards. Every test asserts that no violation happened.
 - **Cut writes.** In a cut write, the words before the cut land, the words after it don't, and the cut word is torn one of four ways:
@@ -152,7 +155,7 @@ The test flash implements `NorFlash` and its async twin:
   - **whole:** the word lands.
 - **Cut erases.** Random programmed bits go back to 1, and every word that held anything stays unwritable until a full erase.
 - **Read errors.** Optionally, a read of a torn or weakly erased word returns an error.
-- **Geometries:** write sizes of 2, 4, 8, 16 and 32 bytes; pages of 2 and 4 KB; the two pages on one flash and on two.
+- **Geometries:** write sizes of 2, 4, 8, 16 and 32 bytes; pages of 2 and 4 KB; the two pages adjacent and apart.
 
 The driver makes many changes, enough for several flips and for the sequence numbers to wrap. Before each change it cuts the power at every write and erase, once with each tear, and then checks:
 - the store opens;
@@ -163,6 +166,31 @@ The driver makes many changes, enough for several flips and for the sequence num
 For the first changes it also cuts a second time, at every step of that recovery. Both resume policies are tested; `Append` runs only against flash models that say they allow it.
 
 Unit tests cover the format: a torn record at every byte, a CRC that fails, serial-number order across the wrap.
+
+## Mapped pages (after the first release)
+
+Where the pages are memory-mapped, records could be read in place instead of copied. `PagePair` would get a method with a default, `fn mapped(&self, page: Page) -> Option<&[u8]>`, returning `None` unless the implementation offers the page as a slice. Where it does, the log also offers `newest_first(&self) -> impl Iterator<Item = &[u8]>`, borrowing records from flash: no buffer and no copy, the same in both forms. The borrow keeps it sound: the slices borrow the pages shared, and writing needs `&mut`.
+
+A read through a slice is a plain load, so it can't report an ECC error; on flash that faults on an uncorrectable error, it faults. So an implementation offers `mapped` only where a torn word can't fault: flash without ECC, or ECC set to flag errors instead of faulting. Adding the method with a default breaks nothing, so it waits until after the first release.
+
+External flash on SPI or QSPI is mapped, if at all, only through the controller's memory-mapped mode, which is suspended while the flash is written or erased, so it offers no slices either.
+
+## ECC errors on read
+
+What happens when a read meets a word a power cut tore, by kind of flash:
+
+- **Internal flash with ECC raises a fault** unless the driver prepares for it:
+  - **PIC32CK.** The NVMCTRL's ECC mode (`ECCCTRL.ECCCTL`, loaded at reset from a configuration fuse; data sheet DS60001795, sections 31.3.12 and 11.5.1.9) decides:
+    - in "ECC on" and "dynamic", an uncorrectable error is a bus error, which the initiator takes as a bus fault; the word is held in the read buffer tagged as bad, so reading it again faults again (section 31.3.12.2);
+    - in "dynamic without bus error", it only sets `INTFLAG.DERR`, which a driver can check after a read;
+    - in "no error check", nothing is reported and the read returns the bits as they are.
+    The fuse's value after a chip erase, `0x70`, selects "no error check" with the mode left unlocked, so software can change it at run time. What a given board's fuse holds isn't known until read.
+  - **STM32 with ECC** (G0, G4, L4, L5, U5, WB and others): an uncorrectable error raises an NMI; on the H7 it is a bus error. embassy-stm32 turns both into `Error::Ecc` on its main branch (commit d796c037c, 2026-11-10, `src/flash/ecc.rs`): an NMI handler that records the error during the driver's reads, and on the H7 reads with bus faults ignored (`FAULTMASK` and `SCB.CCR.BFHFNMIGN`). Its last release, 0.6.0, reads with a plain copy and faults.
+  - After an error the failing word may be served again from the flash's read buffer or a cache, without a check. A driver must replace the buffer (read another word) and flush caches before reading on.
+- **Internal flash without ECC** (STM32F0, F1, F3, F4): a torn word reads as whatever bits it holds. The record's CRC rejects it.
+- **External SPI NOR** mostly has no ECC: a torn word reads as whatever bits it holds, and the controller reports only transport errors. Some newer parts have ECC on chip over small units, reported in status registers rather than in the read itself (unverified, part by part). Either way the record's CRC rejects bad data.
+
+So flashflip asks one thing of a flash driver: **an uncorrectable error on `read` comes back as an error, never as a fault.** For drivers that don't do that yet, it's the driver's job to fix, not the store's; the docs of `PagePair` and of `flashflip-embedded-storage` say so.
 
 ## Bench tests (not in CI)
 
@@ -178,28 +206,32 @@ Run as generic examples on real parts: first a PIC32CK, whose flash takes 32-byt
 
 The results decide two things:
 - **Which flash may use `Resume::Append`.**
-- **How a HAL's flash read must report an uncorrectable error:** as `Err`, never as a fault. On the PIC32CK, the "dynamic without bus error" ECC mode sets a flag instead of faulting (data sheet DS60001795, section 31.3.12.1.5), so a HAL can check the flag after a read.
+- **How a driver's flash read must report an uncorrectable error** on each part: which ECC mode to use, and what the error looks like (see "ECC errors on read"). On the PIC32CK, also read the boards' ECC fuse first.
 
 ## Phases
 
-0. **Repo and API.** The workspace; `flashflip` with `Pages`, the record format, the traits and the `testing` feature, with its own tests; the size measurement; CI (host tests, clippy, cargo-deny, REUSE).
-1. **Log.** `flashflip-log`, blocking and async, `EraseFirst`, passing the full power-cut suite at every write size.
-2. **Settings.** `Settings`, blocking and async, passing the suite, with the snapshot limit checked on every write.
-3. **First release** of the three crates.
+0. **Repo and API.** The workspace; `flashflip` with `PagePair`, the record format, the traits and the `testing` feature; `flashflip-embedded-storage` with `Pages`; each with its own tests; the size measurement; CI (host tests, clippy, docs, a no_std build, the oldest supported Rust, cargo-deny, REUSE).
+1. **Log.** `flashflip::log`, blocking and async, `EraseFirst`, passing the full power-cut suite at every write size.
+2. **Settings.** `flashflip::settings`, blocking and async, passing the suite, with the snapshot limit checked on every write.
+3. **First release** of `flashflip` and `flashflip-embedded-storage`, before 2026-12-04 11:49 UTC, while the unused `flashflip-log` and `flashflip-settings` placeholders can still be deleted without conditions.
 4. **Resume policy.** After the bench tests: `Resume::Append`, with read-back checking, for the flash it suits.
+5. **Mapped pages.** `PagePair::mapped`, and the log's borrowing `newest_first` where pages offer it.
 
 ## Decisions
 
 - The name is flashflip (2026-12-01).
-- Its own repo of separate crates on a shared API crate, with the test flash in the API crate behind a feature.
+- Its own repo. The stores are modules of `flashflip`, so what they share stays private (2026-12-01); the bridge to `embedded-storage` is a crate of its own, so its types stay out of the API (2026-12-01). The test pages are in `flashflip` behind a feature.
+- Pages are two offsets within memory managed by one flash controller; two controllers are out of scope for now (2026-12-01).
 - Two pages only, small data only.
 - One record format and one log under both the change log and settings. Settings snapshot on every page they open.
 - Open never writes, and no page holding the newest complete state is ever erased.
 - A failed write flips to the other page, and read errors are taken as invalid records.
 - The default resume policy is `EraseFirst`; `Append` is opt-in.
+- Nothing assumes the flash is memory-mapped: reads copy into a buffer the caller lends, and the log's records come back as an `Iterator` over it, the same blocking and async. Reading mapped pages in place comes after the first release (2026-12-01).
+- A flash driver must return an uncorrectable ECC error from `read`, never fault.
 - The record format is shaped for one record per flash word on 16- and 32-byte words.
 - Public from the start, committing to `main` until the first release, then pull requests.
-- 0.0.0 placeholders for the three crates on crates.io.
+- 0.0.0 placeholders on crates.io for `flashflip` and `flashflip-embedded-storage`, and for `flashflip-log` and `flashflip-settings`, no longer needed and due to be deleted.
 
 ## Open questions
 

@@ -1,0 +1,19 @@
+[package]
+name = "flashflip-embedded-storage"
+description = "flashflip's two pages on any NOR flash that implements embedded-storage or embedded-storage-async"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+
+[dependencies]
+embedded-storage = "0.3.1"
+embedded-storage-async = "0.4.1"
+flashflip = { path = "../flashflip", version = "0.1.0" }
+
+[lints]
+workspace = true

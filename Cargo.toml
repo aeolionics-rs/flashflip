@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["flashflip", "flashflip-embedded-storage"]
+# Built for thumbv6m only, to measure code size (see its README).
+exclude = ["size"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/aeolionics-rs/flashflip"
+keywords = ["flash", "nor-flash", "storage", "embedded", "no-std"]
+categories = ["embedded", "no-std"]
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }

@@ -1,0 +1,22 @@
+[package]
+name = "flashflip"
+description = "Small data kept power-fail safe in two pages of NOR flash, never writing a flash word twice between erases"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+
+[features]
+# Two pages of write-once test flash with power cuts, and the driver that cuts
+# the power at every step (needs std).
+testing = []
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

@@ -1,0 +1,23 @@
+# Code size on a Cortex-M0 (thumbv6m) at opt-level "z": what a firmware links of the stores, over
+# a flash whose operations are extern functions, so the flash itself isn't counted.
+[package]
+name = "flashflip-size"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+embedded-storage-async = "0.4.1"
+flashflip = { path = "../flashflip" }
+flashflip-embedded-storage = { path = "../flashflip-embedded-storage" }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[workspace]
