@@ -34,9 +34,39 @@
 //! # The buffer
 //!
 //! `N` bytes, through which every record is read and written whole. It holds the largest record:
-//! a value of up to [`record::max_data`]`(N, write size)` bytes. Opening pages holding a value
-//! longer than that, as one written with a larger `N` would, leaves it out of the [`State`], and
-//! the store then refuses every change with [`Error::Unread`], so that no snapshot loses it.
+//! a value of up to [`record::max_data`]`(N, write size)` bytes; [`record::size`] gives the `N`
+//! that holds a value of a given length. Opening pages holding a value longer than that, as one
+//! written with a larger `N` would, leaves it out of the [`State`], and the store then refuses
+//! every change with [`Error::Unread`], so that no snapshot loses it.
+//!
+//! So `N` holds the largest record that any version of the program has written to the pages, not
+//! only the largest it writes now. A new version may make its values shorter, or stop using a key
+//! (a [`set`](Settings::set) takes a value of any length up to the limit, and a key can be
+//! removed), but must not make `N` smaller while a record written with the larger one may still be
+//! in flash.
+//!
+//! # Changing the values between versions
+//!
+//! The values outlive the program that wrote them: an update opens what the version before it
+//! wrote, and going back to an earlier version (a failed trial of an update, or a rollback) opens
+//! what a later one wrote. The store keeps no version of its own and never changes a value it reads, so
+//! these are the program's to handle. Keeping to these rules across every version that can open
+//! the pages, the oldest a rollback reaches included, handles them:
+//!
+//! - **Pick `N` once, with room to spare, and keep it.** A version with a smaller `N` can't read
+//!   a longer record an earlier one wrote, and an earlier version can't read one a later version
+//!   wrote with a larger `N`: either makes no change until it is replaced.
+//! - **Grow by adding keys, not by making values longer.** `N` bounds one record, not the whole:
+//!   new data in a new key costs only room in the page.
+//! - **Never change what a key's value means.** A new encoding goes under a new key, and the old
+//!   key is removed once no version that may open the pages reads it.
+//! - **Ignore what you don't know.** [`State::apply`] passes over a key it doesn't know, and a
+//!   value longer than it expects is read as far as it knows.
+//!
+//! An earlier version opening a later one's values drops the keys it doesn't know at its first
+//! change, as its snapshot holds only the keys its [`State`] lists: when the later version comes
+//! back, those keys have no value. Going back doesn't restore the values the earlier version
+//! had: they were in flash the later version may have written over.
 //!
 //! # Example
 //!
