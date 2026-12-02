@@ -12,7 +12,7 @@ import pathlib
 import subprocess
 import sys
 
-# What the code measured after the log and settings, with some room; the target is 2 KB (PLAN.md, open question 3).
+# What the code measured after the log and settings, with some room; the target is 2 KB (PLAN.md, open question 4).
 BUDGET = 8192
 HERE = pathlib.Path(__file__).resolve().parent
 

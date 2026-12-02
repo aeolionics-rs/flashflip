@@ -143,7 +143,7 @@ pub trait State {
 ## Size and RAM
 
 - Target: the log plus `Settings`, both async, in **2 KB or less** on thumbv6m at opt-level "z". A single-record prototype of this design measured 1.5 KB in the same setup.
-- Measured after phase 1: `ChangeLog`, async, opened, appended to and read back, about **3.7 KB** in that setup: about 0.9 KB to open (scanning), 0.9 KB to append, 1.2 KB to read back. Over the target: CI's budget is set from the measurements for now, and the code is shrunk after the first release; see open question 3.
+- Measured after phase 1: `ChangeLog`, async, opened, appended to and read back, about **3.7 KB** in that setup: about 0.9 KB to open (scanning), 0.9 KB to append, 1.2 KB to read back. Over the target: CI's budget is set from the measurements for now, and the code is shrunk after the first release; see open question 4.
 - Measured after phase 2: settings, async, opened, set and removed, about **3.1 KB** more: 1.2 KB for a change (the size check, the append and the flip), 0.9 KB to open and replay, and the rest for writing records. With the log and the record entry point, 7.3 KB in all; CI's budget is 8 KB.
 - Measure it in CI with a build over an extern flash, so a change that grows it shows up.
 - RAM: the store's buffer of `N` bytes (for settings, the largest record), and a few words of cursor.
