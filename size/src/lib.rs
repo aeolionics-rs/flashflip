@@ -143,7 +143,7 @@ impl State for Four {
 
 static mut SETTINGS: Option<Settings<Pages<F>, Four, 32>> = None;
 
-/// Settings, async: opened, and a value set and removed.
+/// Settings, async: opened, a value set and removed, and compacted.
 #[unsafe(no_mangle)]
 pub extern "C" fn size_settings_open() -> i32 {
     let Ok(pages) = Pages::new_async(F, [0, 4096]) else { return -1 };
@@ -164,6 +164,15 @@ pub extern "C" fn size_settings_set(key: u16, value: u32) -> i32 {
 pub extern "C" fn size_settings_remove(key: u16) -> i32 {
     match unsafe { (*core::ptr::addr_of_mut!(SETTINGS)).as_mut() } {
         Some(settings) => block_on(settings.remove_async(Key(key))).map_or(-1, |()| 0),
+        None => -2,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn size_settings_compact() -> i32 {
+    match unsafe { (*core::ptr::addr_of_mut!(SETTINGS)).as_mut() } {
+        Some(settings) if settings.unread() => -3,
+        Some(settings) => block_on(settings.compact_async()).map_or(-1, |()| 0),
         None => -2,
     }
 }

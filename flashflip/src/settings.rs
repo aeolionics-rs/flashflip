@@ -24,6 +24,8 @@
 //! - **The change is applied to the [`State`] once it is in flash**, never before.
 //! - **A change that changes nothing** (a value set to what it is, a key removed that has none)
 //!   writes nothing.
+//! - **A compact** ([`compact`](Settings::compact)) is a flip with no change: a snapshot of the
+//!   values as the [`State`] gives them now, written even when nothing has changed.
 //! - **Small data only.** A change is refused if a snapshot of the values with it, and the commit
 //!   record, would not fit in one page: the limit is checked at every change, not found at a flip.
 //!   Leave room for changes, or every change erases a page.
@@ -36,14 +38,49 @@
 //! `N` bytes, through which every record is read and written whole. It holds the largest record:
 //! a value of up to [`record::max_data`]`(N, write size)` bytes; [`record::size`] gives the `N`
 //! that holds a value of a given length. Opening pages holding a value longer than that, as one
-//! written with a larger `N` would, leaves it out of the [`State`], and the store then refuses
-//! every change with [`Error::Unread`], so that no snapshot loses it.
+//! written with a larger `N` would, leaves it out of the [`State`] ([`unread`](Settings::unread)
+//! says so), and the store then refuses every change with [`Error::Unread`], so that no snapshot
+//! loses it.
 //!
 //! So `N` holds the largest record that any version of the program has written to the pages, not
 //! only the largest it writes now. A new version may make its values shorter, or stop using a key
 //! (a [`set`](Settings::set) takes a value of any length up to the limit, and a key can be
 //! removed), but must not make `N` smaller while a record written with the larger one may still be
-//! in flash.
+//! in flash, unless it makes the records shorter first.
+//!
+//! ## Making `N` smaller
+//!
+//! A version whose values are shorter than an earlier one's can make the records shorter at
+//! start-up, while memory is to spare, and keep a smaller `N` after:
+//!
+//! 1. Open the pages with the smaller `N`. If no value was [`unread`](Settings::unread), that's
+//!    all.
+//! 2. Otherwise take the pages back, and open them with a larger `N`, one that holds the longest
+//!    record ever written. The [`State`] takes in each value in its new, shorter form.
+//! 3. [`compact`](Settings::compact): a snapshot of the values in that form.
+//! 4. Open the pages with the smaller `N` again.
+//!
+//! The larger buffer is needed only while that runs, on the stack or wherever the store is, but
+//! it must still hold the longest record ever written. A power cut part way leaves the records as
+//! they were, or shortened, and the steps start again at the next boot.
+//!
+//! ```
+//! use flashflip::settings::{Error, Settings};
+//! use flashflip::{PagePair, State};
+//!
+//! /// The settings with a 64-byte buffer, after versions that wrote with 256.
+//! fn open<P: PagePair, S: State + Default>(pages: P) -> Result<Settings<P, S, 64>, Error<P::Error>> {
+//!     let settings = Settings::<_, _, 64>::open(pages, S::default());
+//!     if !settings.unread() {
+//!         return Ok(settings);
+//!     }
+//!     let (pages, _) = settings.into_inner();
+//!     let mut large = Settings::<_, _, 256>::open(pages, S::default());
+//!     large.compact()?;
+//!     let (pages, _) = large.into_inner();
+//!     Ok(Settings::open(pages, S::default()))
+//! }
+//! ```
 //!
 //! # Changing the values between versions
 //!
@@ -54,8 +91,9 @@
 //! the pages, the oldest a rollback reaches included, handles them:
 //!
 //! - **Pick `N` once, with room to spare, and keep it.** A version with a smaller `N` can't read
-//!   a longer record an earlier one wrote, and an earlier version can't read one a later version
-//!   wrote with a larger `N`: either makes no change until it is replaced.
+//!   a longer record an earlier one wrote (unless it makes the records shorter first, as above),
+//!   and an earlier version can't read one a later version wrote with a larger `N`: either makes
+//!   no change until it is replaced.
 //! - **Grow by adding keys, not by making values longer.** `N` bounds one record, not the whole:
 //!   new data in a new key costs only room in the page.
 //! - **Never change what a key's value means.** A new encoding goes under a new key, and the old
@@ -165,6 +203,13 @@ impl<P, S, const N: usize> Settings<P, S, N> {
         &self.state
     }
 
+    /// Whether opening left a value out: one longer than the buffer holds, or one whose read
+    /// failed. The store then refuses every change, and [`compact`](Settings::compact), with
+    /// [`Error::Unread`].
+    pub fn unread(&self) -> bool {
+        self.cursor.unread
+    }
+
     /// The pages and the live values, back.
     pub fn into_inner(self) -> (P, S) {
         (self.pages, self.state)
@@ -211,6 +256,17 @@ impl<P: PagePair, S: State, const N: usize> Settings<P, S, N> {
         self.state.apply(key, None);
         Ok(())
     }
+
+    /// Write a snapshot of the [`State`] as it is to the other page, erased first, with no change:
+    /// every value as the [`State`] gives it now. It writes even when nothing has changed.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Flash`] if the write failed on both tries; [`Error::DataTooLong`],
+    /// [`Error::Full`] or [`Error::Unread`] as they say.
+    pub fn compact(&mut self) -> Result<(), Error<P::Error>> {
+        run(Io::<_, N>::new(Blocking(&mut self.pages), &mut self.buf).compact(&mut self.cursor, &self.state))
+    }
 }
 
 impl<P: Pages, S: State, const N: usize> Settings<P, S, N> {
@@ -241,6 +297,15 @@ impl<P: Pages, S: State, const N: usize> Settings<P, S, N> {
         Io::<_, N>::new(&mut self.pages, &mut self.buf).change(&mut self.cursor, &self.state, key, None).await?;
         self.state.apply(key, None);
         Ok(())
+    }
+
+    /// As [`Settings::compact`], on async pages.
+    ///
+    /// # Errors
+    ///
+    /// As [`Settings::compact`].
+    pub async fn compact_async(&mut self) -> Result<(), Error<P::Error>> {
+        Io::<_, N>::new(&mut self.pages, &mut self.buf).compact(&mut self.cursor, &self.state).await
     }
 }
 
@@ -307,21 +372,65 @@ impl<Q: Pages, const N: usize> Io<'_, Q, N> {
         state.value(key, &mut self.buf[HEADER..HEADER + Self::max_value()])
     }
 
-    /// Writes, at the start of `page`, erased first, a snapshot of `state` with `key` set to
-    /// `value` (or removed, for `None`), then the commit record: where the next record goes.
-    async fn flip<S: State>(&mut self, cursor: &mut Cursor, state: &S, page: Page, key: Key, value: Option<&[u8]>) -> Result<usize, Error<Q::Error>> {
+    /// Writes, at the start of `page`, erased first, a snapshot of `state` with the change made
+    /// (a key set to a value, or removed, for `None`), if any, then the commit record: where the
+    /// next record goes.
+    async fn flip<S: State>(&mut self, cursor: &mut Cursor, state: &S, page: Page, change: Option<(Key, Option<&[u8]>)>) -> Result<usize, Error<Q::Error>> {
         self.pages.erase(page).await.map_err(Error::Flash)?;
+        let key = change.map(|(key, _)| key);
         let mut offset = 0;
-        for k in state.keys().filter(|k| *k != key) {
+        for k in state.keys().filter(|k| Some(*k) != key) {
             let len = self.value(state, k).ok_or(Error::DataTooLong)?;
             offset += self.record(cursor, page, offset, Kind::Data, k, len).await?;
         }
-        if let Some(value) = value {
+        if let Some((key, Some(value))) = change {
             self.buf[HEADER..HEADER + value.len()].copy_from_slice(value);
             offset += self.record(cursor, page, offset, Kind::Data, key, value.len()).await?;
         }
         offset += self.record(cursor, page, offset, Kind::Commit, Key::NONE, 0).await?;
         Ok(offset)
+    }
+
+    /// The bytes a snapshot of `state`'s values, but `except`'s, and the commit record take.
+    fn snapshot<S: State>(&mut self, state: &S, except: Option<Key>) -> Result<usize, Error<Q::Error>> {
+        let w = Q::WRITE_SIZE;
+        let mut size = record::size(0, w);
+        for k in state.keys().filter(|k| Some(*k) != except) {
+            size += record::size(self.value(state, k).ok_or(Error::DataTooLong)?, w);
+        }
+        Ok(size)
+    }
+
+    /// Writes a snapshot of `state` to the page without the newest, erased first, with no change:
+    /// tried once more on a failed write, as a change's flip is.
+    async fn compact<S: State>(&mut self, cursor: &mut Cursor, state: &S) -> Result<(), Error<Q::Error>> {
+        if cursor.unread {
+            return Err(Error::Unread);
+        }
+        if self.snapshot(state, None)? > self.pages.page_size() {
+            return Err(Error::Full);
+        }
+        let mut error = Error::Full;
+        for _ in 0..2 {
+            cursor.active = None;
+            let page = cursor.current.map_or(Page::A, |(page, _)| page.other());
+            let before = cursor.current;
+            match self.flip(cursor, state, page, None).await {
+                Ok(end) => {
+                    cursor.active = Some((page, end));
+                    return Ok(());
+                }
+                Err(e) => {
+                    // Its snapshot isn't whole: the page before is still the newest.
+                    cursor.current = before;
+                    match e {
+                        Error::Flash(_) => error = e,
+                        _ => return Err(e),
+                    }
+                }
+            }
+        }
+        Err(error)
     }
 
     /// As [`put`](Self::put), with the next sequence number, used up whether the write works or
@@ -353,10 +462,7 @@ impl<Q: Pages, const N: usize> Io<'_, Q, N> {
         }
         // The snapshot with the change made, and its commit, fit a page.
         let w = Q::WRITE_SIZE;
-        let mut snapshot = record::size(0, w) + value.map_or(0, |_| record::size(len, w));
-        for k in state.keys().filter(|k| *k != key) {
-            snapshot += record::size(self.value(state, k).ok_or(Error::DataTooLong)?, w);
-        }
+        let snapshot = self.snapshot(state, Some(key))? + value.map_or(0, |_| record::size(len, w));
         let page_size = self.pages.page_size();
         if snapshot > page_size {
             return Err(Error::Full);
@@ -379,7 +485,7 @@ impl<Q: Pages, const N: usize> Io<'_, Q, N> {
                     cursor.active = None;
                     let page = cursor.current.map_or(Page::A, |(page, _)| page.other());
                     let before = cursor.current;
-                    let flipped = self.flip(cursor, state, page, key, value).await.map(|end| (page, end));
+                    let flipped = self.flip(cursor, state, page, Some((key, value))).await.map(|end| (page, end));
                     if flipped.is_err() {
                         // Its snapshot isn't whole: the page before is still the newest.
                         cursor.current = before;

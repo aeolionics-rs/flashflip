@@ -137,6 +137,7 @@ pub trait State {
 
 - `open(pages, state)` replays the committed page into the caller's `state`, which should start with no values: every key it lists goes into the next snapshot.
 - `set(key, value)` and `remove(key)` write, then apply.
+- `unread()` says whether open left a value out; `compact()` writes a snapshot of the state to the other page with no change, even when nothing has changed, refused as a change is when a value was left out or the snapshot wouldn't fit.
 - The caller keeps its typed struct and its own encoding of each key's value. The store sees bytes, and asks for them one key at a time into its buffer, so a snapshot can be written async.
 
 ## Size and RAM
@@ -232,6 +233,7 @@ The results decide two things:
 - Two pages only, small data only.
 - One record format and one log under both the change log and settings. Settings snapshot on every page they open: the values with the change made, then the commit (2026-12-01).
 - Settings read and write each record whole through their buffer, so `N` bounds a value; a store that couldn't read every value at open makes no changes (2026-12-01).
+- A program shrinks `N` itself, at start-up: open small, and if a value is unread, open with a larger `N`, `compact`, and open small again. `unread()` and `compact()` are what it needs; the larger `N` must still hold the longest record ever written (2026-12-02, #1).
 - No traits for the stores: each has one implementation, and a low-RAM store would need another shape of trait anyway. Their methods are inherent, the async ones with an `_async` suffix, as `open_async` has. A trait can come when a second store needs one (2026-12-01).
 - Open never writes, and no page holding the newest complete state is ever erased.
 - A failed write flips to the other page, and read errors are taken as invalid records.
@@ -249,9 +251,5 @@ The results decide two things:
    - leave encoding to the caller;
    - an optional `minicbor` feature for parts with room;
    - a minimal CBOR subset of our own (integers, byte and text strings, arrays, maps).
-3. **Shrinking `N`, and a version for the values.** A program that wants a smaller `N` than an earlier version wrote with could shrink the records itself, at start-up while memory is to spare:
-   - open with the smaller `N`; if a value was left unread, take the pages back, open them with a larger `N` (a second, short-lived store), let the `State` take in the old values in its new form, and write a snapshot of it; then open with the smaller `N` again.
-   - Two small additions make that work: `unread()`, saying open left a value out (today only a change's `Error::Unread` says so), and `compact()`, writing a snapshot of the `State` to the other page with no change (today a flip needs a change, and a change that changes nothing writes nothing).
-   - The larger `N` must still hold the longest record ever written: this moves that cost from the program's life to its start-up, it doesn't remove it.
-   - A version, for a program whose values change meaning rather than length: an associated `State::VERSION` (default 0), written as the commit record's data at every snapshot, with a way to read it before replaying. The commit record is the last of a snapshot, but a scan finds it before the replay starts. A reader that doesn't know about it already skips a commit record's data, so it can come after the first release without a format change. One version per snapshot is enough, since each session's first change writes a new snapshot.
+3. **A version for the values**, for a program whose values change meaning rather than length: an associated `State::VERSION` (default 0), written as the commit record's data at every snapshot, with a way to read it before replaying. The commit record is the last of a snapshot, but a scan finds it before the replay starts. A reader that doesn't know about it already skips a commit record's data, so it can come after the first release without a format change. One version per snapshot is enough, since each session's first change writes a new snapshot.
 4. **Code size.** The log alone is about 3.7 KB, and settings about 3.1 KB, against a 2 KB target for the two together. Decided: release first with CI's budget set from what is measured, raised again for the settings, and shrink after the release. Places to look: `read_newest` walking the headers again for each record, and the size of the async state machines.

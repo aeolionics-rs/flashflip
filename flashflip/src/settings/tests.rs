@@ -348,6 +348,192 @@ fn a_flip_that_fails_part_way_keeps_the_snapshot_before() {
     assert_eq!(pages.pages.violations(), [] as [String; 0]);
 }
 
+/// A compact writes a snapshot of the state to the other page, with no change, even when
+/// nothing has changed; the changes after it follow it there.
+#[test]
+fn a_compact_writes_a_snapshot() {
+    let mut pages = TestPages::<4, 256>::new();
+    let expect = Map(BTreeMap::from([(1, b"one".to_vec()), (2, b"two".to_vec())]));
+    {
+        let mut s = open(&mut pages);
+        s.set(Key(1), b"one").unwrap();
+        s.set(Key(2), b"two").unwrap();
+        s.compact().unwrap();
+        assert_eq!(s.state(), &expect);
+        s.compact().unwrap();
+    }
+    assert_eq!((pages.erases(Page::A), pages.erases(Page::B)), (2, 1));
+    {
+        let mut s = open(&mut pages);
+        assert_eq!(s.state(), &expect);
+        assert!(!s.unread());
+        // After open: to page B, and a change follows it there.
+        s.compact().unwrap();
+        s.set(Key(3), b"three").unwrap();
+    }
+    assert_eq!((pages.erases(Page::A), pages.erases(Page::B)), (2, 2));
+    assert_eq!(open(&mut pages).state(), &applied(expect, Key(3), Some(b"three")));
+    assert_eq!(pages.violations(), [] as [String; 0]);
+}
+
+/// A compact of empty pages writes a snapshot of nothing.
+#[test]
+fn a_compact_of_nothing() {
+    let mut pages = TestPages::<4, 256>::new();
+    open(&mut pages).compact().unwrap();
+    assert_eq!(pages.erases(Page::A), 1);
+    assert_eq!(open(&mut pages).state(), &Map::default());
+}
+
+/// A compact is refused, writing nothing, when open left a value out, when a value is missing,
+/// and when the snapshot wouldn't fit a page.
+#[test]
+fn a_compact_is_refused() {
+    let mut pages = TestPages::<4, 512>::new();
+    super::Settings::<_, Map, 128>::open(&mut pages, Map::default()).set(Key(1), &[7; 100]).unwrap();
+    let mut s = open(&mut pages);
+    assert!(s.unread());
+    let steps = s.pages_mut().steps();
+    assert_eq!(s.compact(), Err(Error::Unread));
+    assert_eq!(s.pages_mut().steps(), steps);
+
+    // A state that starts with more than a page holds.
+    let big = Map((1..=10).map(|k| (k, vec![k as u8; 40])).collect());
+    let mut s = super::Settings::<_, Map, N>::open(TestPages::<4, 256>::new(), big);
+    assert!(!s.unread());
+    assert_eq!(s.compact(), Err(Error::Full));
+    assert_eq!(s.pages_mut().steps(), 0);
+}
+
+/// A state that re-encodes what it reads, and the four steps that make the buffer smaller: open
+/// small, find a value unread, open large and compact, open small again.
+#[test]
+fn a_compact_makes_the_buffer_smaller() {
+    /// Keeps at most 8 bytes of each value: its new, shorter form.
+    #[derive(Clone, Default, PartialEq, Eq, Debug)]
+    struct Short(Map);
+    impl State for Short {
+        fn apply(&mut self, key: Key, value: Option<&[u8]>) {
+            self.0.apply(key, value.map(|v| &v[..v.len().min(8)]));
+        }
+        fn keys(&self) -> impl Iterator<Item = Key> + '_ {
+            self.0.keys()
+        }
+        fn value(&self, key: Key, buf: &mut [u8]) -> Option<usize> {
+            self.0.value(key, buf)
+        }
+    }
+
+    let mut pages = TestPages::<4, 512>::new();
+    {
+        let mut old = super::Settings::<_, Map, 128>::open(&mut pages, Map::default());
+        old.set(Key(1), &[1; 100]).unwrap();
+        old.set(Key(2), b"two").unwrap();
+    }
+    let s = super::Settings::<_, Short, 32>::open(&mut pages, Short::default());
+    assert!(s.unread());
+    let (pages, _) = s.into_inner();
+    let mut large = super::Settings::<_, Short, 128>::open(pages, Short::default());
+    assert!(!large.unread());
+    large.compact().unwrap();
+    let (pages, _) = large.into_inner();
+    let mut s = super::Settings::<_, Short, 32>::open(pages, Short::default());
+    assert!(!s.unread());
+    assert_eq!(s.state().0.0, BTreeMap::from([(1, vec![1; 8]), (2, b"two".to_vec())]));
+    s.set(Key(3), b"three").unwrap();
+    let (pages, _) = s.into_inner();
+    assert_eq!(pages.violations(), [] as [String; 0]);
+}
+
+/// A power cut at every step of a compact, made from a fresh open and in a session after
+/// changes: the store opens holding the same values, and takes a change and a compact after.
+fn compact_cut<const W: usize, const PAGE: usize>() {
+    let mut pages = TestPages::<W, PAGE>::new();
+    {
+        let mut s = open(&mut pages);
+        for n in 0..12 {
+            let (key, value) = change(n);
+            make(&mut s, key, value.as_deref()).unwrap();
+        }
+    }
+    let map = open(&mut pages).state().clone();
+    let check = |mut p: TestPages<W, PAGE>, what: &str| {
+        let mut s = open(&mut p);
+        assert_eq!(s.state(), &map, "{what}: opened");
+        s.compact().unwrap_or_else(|e| panic!("{what}: compact after: {e:?}"));
+        s.set(Key(9), b"nine").unwrap_or_else(|e| panic!("{what}: change after: {e:?}"));
+        let (p, state) = s.into_inner();
+        assert_eq!(open(&mut *p).state(), &state, "{what}: reopened");
+        assert!(p.violations().is_empty(), "{what}: {:?}", p.violations());
+    };
+    at_every_step(
+        &pages,
+        |p| {
+            let _ = open(p).compact();
+        },
+        |p, cut| check(p, &format!("{W}-byte words, compact after open, cut {}/{} {:?}", cut.step, cut.steps, cut.tear)),
+    );
+    // In a session: a change first, so the compact leaves a page this session wrote.
+    let mut s = open(pages.clone());
+    s.set(Key(1), b"again").unwrap();
+    let map = s.state().clone();
+    let mut whole = s.clone();
+    let start = whole.pages_mut().steps();
+    whole.compact().unwrap();
+    let steps = whole.pages_mut().steps() - start;
+    for step in 1..=steps {
+        for (t, tear) in TEARS.iter().enumerate() {
+            let mut cut = s.clone();
+            cut.pages_mut().cut_at(step, *tear, (step * 4 + t) as u64);
+            assert!(cut.compact().is_err());
+            assert_eq!(cut.state(), &map);
+            let (mut p, _) = cut.into_inner();
+            p.power_on();
+            let mut opened = open(&mut p);
+            assert_eq!(opened.state(), &map, "{W}-byte words, compact in session, cut {step}/{steps} {tear:?}");
+            opened.compact().unwrap();
+            assert!(p.violations().is_empty(), "{:?}", p.violations());
+        }
+    }
+}
+
+#[test]
+fn a_compact_cut_at_every_step() {
+    compact_cut::<2, 256>();
+    compact_cut::<4, 256>();
+    compact_cut::<8, 256>();
+    compact_cut::<16, 256>();
+    compact_cut::<32, 256>();
+}
+
+/// A compact that fails part way is tried again on the same page, and both tries failing leaves
+/// the store as it was.
+#[test]
+fn a_failed_compact_is_tried_again() {
+    let mut s = open(Flaky {
+        pages: TestPages::<4, 256>::new(),
+        writes: 0,
+        fail: vec![],
+    });
+    s.set(Key(1), b"a").unwrap();
+    s.set(Key(2), b"b").unwrap();
+    let expect = s.state().clone();
+    let writes = s.pages_mut().writes;
+    s.pages_mut().fail = vec![writes + 2];
+    s.compact().unwrap();
+    // Both tries on page B: page A, holding the newest whole snapshot, is never erased.
+    let pages = &s.pages_mut().pages;
+    assert_eq!((pages.erases(Page::A), pages.erases(Page::B)), (1, 2));
+    let writes = s.pages_mut().writes;
+    s.pages_mut().fail = vec![writes + 1, writes + 2];
+    assert!(matches!(s.compact(), Err(Error::Flash(_))));
+    assert_eq!(s.state(), &expect);
+    s.set(Key(3), b"c").unwrap();
+    let (mut pages, state) = s.into_inner();
+    assert_eq!(open(&mut pages).state(), &state);
+    assert_eq!(pages.pages.violations(), [] as [String; 0]);
+}
+
 /// The async store is the same store: the same records in the same flash.
 #[test]
 fn async_and_blocking_settings_agree() {
@@ -359,6 +545,10 @@ fn async_and_blocking_settings_agree() {
         match value {
             Some(value) => block_on(nonblocking.set_async(key, &value)).unwrap(),
             None => block_on(nonblocking.remove_async(key)).unwrap(),
+        }
+        if n % 7 == 6 {
+            blocking.compact().unwrap();
+            block_on(nonblocking.compact_async()).unwrap();
         }
     }
     assert_eq!(blocking.state(), nonblocking.state());
