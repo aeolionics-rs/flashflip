@@ -13,5 +13,9 @@ repository = "https://github.com/aeolionics-rs/flashflip"
 keywords = ["flash", "nor-flash", "storage", "embedded", "no-std"]
 categories = ["embedded", "no-std"]
 
+[workspace.lints.cargo]
+# Fail the build, not warn, on a dependency a library never uses.
+unused_dependencies = "deny"
+
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
