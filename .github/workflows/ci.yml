@@ -23,6 +23,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
+      # Build each crate alone from its package, as crates.io would, so that cargo's unused_dependencies lint
+      # (denied in Cargo.toml) sees every dependency. Tests, examples and feature flags hide it in the steps below.
+      - run: cargo package --workspace
       - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
       - run: cargo test --workspace --all-features
       - run: cargo doc --workspace --all-features --no-deps
